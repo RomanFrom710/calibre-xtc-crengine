@@ -1,0 +1,24 @@
+name: Build crengine-ng WASM
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-wasm:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build Docker image
+        run: docker build -t calibre-xtc-crengine-wasm wasm-build
+
+      - name: Compile crengine.js and crengine.wasm
+        run: |
+          mkdir -p wasm-build/out
+          docker run --rm -v "$PWD/wasm-build/out:/out" calibre-xtc-crengine-wasm
+
+      - name: Upload WASM artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: crengine-ng-wasm
+          path: wasm-build/out/

@@ -1,0 +1,134 @@
+"""Unit tests for the e-ink image pipeline (dithering, status bar, dark mode, cover)."""
+
+from __future__ import annotations
+
+import pytest
+from PIL import Image
+
+from plugin.image_pipeline import (
+    ChapterSpan,
+    PipelineOptions,
+    apply_dithering,
+    apply_threshold,
+    draw_status_bar,
+    prepare_cover_image,
+    process_page_image,
+)
+from plugin.orientation import OrientationConfig
+
+
+def _gradient_image(width: int = 64, height: int = 64) -> Image.Image:
+    raw = bytearray(width * height)
+    for y in range(height):
+        for x in range(width):
+            raw[y * width + x] = int((x / max(1, width - 1)) * 255)
+    return Image.frombytes("L", (width, height), bytes(raw))
+
+
+@pytest.mark.parametrize("mode", ["threshold", "ordered", "atkinson", "floyd-steinberg"])
+def test_dithering_1bit_produces_only_bw(mode: str) -> None:
+    grad = _gradient_image()
+    out = apply_dithering(grad, bits=1, dither_mode=mode, strength=0.7)
+    assert out.mode == "L"
+    assert out.size == grad.size
+    unique = set(out.tobytes())
+    assert unique.issubset({0, 255})
+    assert len(unique) == 2
+
+
+@pytest.mark.parametrize("mode", ["threshold", "ordered", "atkinson", "floyd-steinberg"])
+def test_dithering_2bit_uses_four_levels(mode: str) -> None:
+    grad = _gradient_image()
+    out = apply_dithering(grad, bits=2, dither_mode=mode, strength=0.7)
+    assert out.mode == "L"
+    unique = set(out.tobytes())
+    assert unique.issubset({0, 85, 170, 255})
+    assert len(unique) == 4
+
+
+def test_apply_threshold_boundaries() -> None:
+    img = Image.frombytes("L", (4, 1), bytes([63, 64, 128, 192]))
+    assert list(apply_threshold(img, bits=2).tobytes()) == [0, 85, 170, 255]
+    assert list(apply_threshold(img, bits=1).tobytes()) == [0, 0, 255, 255]
+
+
+def test_status_bar_dark_mode_inverts_uniformly() -> None:
+    base = Image.new("L", (480, 800), 255)
+    chapters = [
+        ChapterSpan("Ch 1", 0, 4),
+        ChapterSpan("Ch 2", 5, 9),
+    ]
+    orient = OrientationConfig.from_dimensions(480, 800, "portrait")
+    opts_light = PipelineOptions(
+        mode="xtc",
+        dither_mode="threshold",
+        dark_mode=False,
+        show_page_number=True,
+        show_chapter_progress=True,
+        show_progress_bar=True,
+        progress_bar_ticks=True,
+        progress_position="bottom",
+        progress_height=28,
+    )
+    opts_dark = PipelineOptions(
+        **{**opts_light.__dict__, "dark_mode": True},
+    )
+
+    light = process_page_image(base, 2, 10, chapters, orient, opts_light)
+    dark = process_page_image(base, 2, 10, chapters, orient, opts_dark)
+
+    # Background pixels in the status bar corner must be 255 in light and 0 in dark.
+    assert light.getpixel((2, 798)) == 255
+    assert dark.getpixel((2, 798)) == 0
+    # Dark mode must not leave a bright white halo anywhere along the bottom margin.
+    strip_dark = dark.crop((0, 772, 480, 800))
+    assert strip_dark.getpixel((0, 0)) == 0
+    # Progress bar track and text must exist in both light and dark.
+    assert 0 in light.crop((0, 772, 480, 800)).tobytes()
+    assert 255 in dark.crop((0, 772, 480, 800)).tobytes()
+
+
+def test_status_bar_top_and_ticks() -> None:
+    base = Image.new("L", (200, 120), 255)
+    chapters = [
+        ChapterSpan("A", 0, 4),
+        ChapterSpan("B", 5, 9),
+    ]
+    opts = PipelineOptions(
+        show_progress_bar=True,
+        progress_bar_ticks=True,
+        show_page_number=False,
+        progress_position="top",
+        progress_height=24,
+        margin_left=10,
+        margin_right=10,
+    )
+    out = draw_status_bar(base, 0, 10, chapters, opts)
+    # Chapter 2 starts at page 5/10 = halfway across [10, 190] -> x = 100.
+    tick_col = [out.getpixel((100, y)) for y in range(18, 24)]
+    assert 0 in tick_col
+
+
+def test_prepare_cover_respects_landscape_keep_portrait_and_dark_mode() -> None:
+    cover = Image.new("RGB", (300, 500), (240, 240, 240))
+    orient = OrientationConfig.from_dimensions(480, 800, "landscape-right")
+
+    opts_keep = PipelineOptions(
+        mode="xtch",
+        keep_cover_portrait=True,
+        dark_mode=True,
+        dark_mode_invert_cover=False,
+    )
+    out_keep = prepare_cover_image(cover, orient, opts_keep)
+    assert out_keep.size == (480, 800)
+    assert out_keep.getpixel((240, 400)) == 255  # Not inverted
+
+    opts_inv = PipelineOptions(
+        mode="xtch",
+        keep_cover_portrait=False,
+        dark_mode=True,
+        dark_mode_invert_cover=True,
+    )
+    out_inv = prepare_cover_image(cover, orient, opts_inv)
+    assert out_inv.size == (480, 800)
+    assert out_inv.getpixel((240, 400)) == 0  # Inverted

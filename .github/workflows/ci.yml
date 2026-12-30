@@ -1,0 +1,33 @@
+name: CI
+
+on:
+  push:
+    branches: [main, "feat/**"]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install Python test dependencies
+        run: python3 -m pip install pillow pytest ruff
+
+      - name: Lint with ruff
+        run: ruff check plugin tools tests build_plugin.py
+
+      - name: Run pytest (including Node.js WASM integration test)
+        run: python3 -m pytest -v
+
+      - name: Package plugin ZIP
+        run: python3 build_plugin.py

@@ -1,44 +1,105 @@
 # calibre-xtc-crengine
 
-A cross-platform Calibre output format plugin (`OutputFormatPlugin`) that converts any Calibre-supported
-e-book into **XTC** (1-bit monochrome `XTG`) or **XTCH** (2-bit 4-level grayscale `XTH`) format for
-**Xteink** e-readers (**Xteink X3** and **Xteink X4**), powered by **crengine-ng compiled to WebAssembly**
-running inside Calibre's built-in Qt WebEngine.
+A cross-platform Calibre output format plugin (`OutputFormatPlugin`) that converts any
+Calibre-supported e-book into **XTC** (1-bit monochrome `XTG`) or **XTCH** (2-bit 4-level grayscale
+`XTH`) format for **Xteink** e-readers (**Xteink X3** and **Xteink X4**), powered by official
+**crengine-ng 0.9.15 compiled to WebAssembly** running inside Calibre's built-in Qt WebEngine.
 
-> **Status:** Stage 1 (`feat/foundation-and-encoder`) — repository foundation, strict streaming
-> XTC/XTCH encoder, orientation model, verification/extraction CLI tools, and unit tests.
-
-## Design Highlights
+## Features
 
 - **Single `.zip` plugin, single output format (`xtc`):** exposes an internal switch between
-  **1-bit XTC (`XTC\0` + `XTG\0`)** and **2-bit 4-level grayscale XTCH (`XTCH` + `XTH\0`)** containers
-  with strict official `crengine-ng` v`0x0100` little-endian binary compliance and 1-based chapter
-  indexing for hardware compatibility.
-- **Cross-platform pure-Python + WASM:** no OS-specific native binaries needed for macOS, Windows,
-  or Linux — `crengine-ng` WASM runs inside Calibre's Qt WebEngine (including headless `ebook-convert`).
+  **1-bit XTC (`XTC\0` + `XTG\0`)** and **2-bit 4-level grayscale XTCH (`XTCH` + `XTH\0`)**
+  containers strictly following the official `crengine-ng` v`0x0100` little-endian specification
+  with 1-based chapter indexing for hardware compatibility.
+- **Cross-platform pure-Python + WASM:** no OS-specific native binaries required for macOS,
+  Windows, or Linux — `crengine-ng` WASM runs inside Calibre's Qt WebEngine (including headless
+  `ebook-convert`).
 - **Device presets & orientations:**
   - **Xteink X3** — `528 × 792 px` (259 PPI)
   - **Xteink X4** — `480 × 800 px` (220 PPI)
-  - **Custom** — manual width and height
+  - **Custom** — manual width and height (`64..4096 px`)
   - Orientations: `portrait`, `portrait-inverted`, `landscape-right`, `landscape-left`
-- **Rich CREngine typography (planned in Stages 2–5):** local/system `.ttf`/`.otf` fonts, size,
-  weight/gamma, line spacing, margins, text alignment, footnotes, and real `.pattern` hyphenation
-  dictionaries (including Russian and English).
-- **E-ink image pipeline (planned in Stage 4):** dithering (Floyd-Steinberg, Atkinson, Ordered,
-  Threshold, and image-only), dark mode (consistent across page content and status bar), cover page
-  as page 0, and configurable status/progress bar with chapter ticks.
-- **Unified settings + live preview window (planned in Stage 5):** two-column `QSplitter` dialog
-  with live preview (`Fit` / `1:1 pixel-perfect`), page turning, cover/text toggle, and sample vs.
-  current book rendering.
-- **Global defaults for all books (planned in Stage 5):** save conversion settings directly as
-  global defaults (excluding debug options), prioritize global XTC settings over stale per-book
-  overrides, and surgically clear per-book `xtc_*` keys.
-- **English-only UI** with clean, compact layout.
+- **Rich CREngine typography:** local/system font families (all weights via Calibre's font
+  scanner) or explicit `.ttf`/`.otf`/`.ttc` file, bundled `DejaVu Serif` fallback, size, weight,
+  gamma, line spacing, margins, text alignment (`justify`, `left`, `right`, `center`, `book`),
+  footnotes, and real `.pattern` hyphenation dictionaries (`auto`, `off`, `algorithmic`, `ru-ru`,
+  `en-us`, `en-gb`, `ru-ru,en-us`, `uk`, `de-1996`, `fr`, `es`, `pl`, `it`).
+- **E-ink image pipeline:** dithering (`floyd-steinberg`, `atkinson`, `ordered`, `threshold`,
+  `crengine-images-only`), uniform dark mode (inverts page content and status bar together), cover
+  page as page 0 (with portrait-in-landscape and dark-mode cover options), optional EPUB CSS/data
+  URI cleanup, and configurable status/progress bar with chapter boundary ticks.
+- **Unified settings + live preview window:** two-column `QSplitter` conversion dialog with
+  scrollable grouped settings on the left and a pinned live preview canvas on the right (`Fit` /
+  `1:1` pixel-perfect scaling, page turning, chapter picker, `Text` / `Cover` toggle,
+  `Sample (RU/EN)` / `Current Book` source, debounce, and two-tier grayscale caching).
+- **Global defaults for all books:** one-click saving of current settings as global defaults
+  (automatically excluding debug options), option to prioritize global XTC defaults over stale
+  per-book overrides, and surgical reset of only `xtc_*` keys for the current book or all books.
+- **English-only UI** with compact layout.
+
+## Installation
+
+### Build from source
+
+```bash
+python3 build_plugin.py
+```
+
+This creates `calibre-xtc-crengine.zip`.
+
+### Install in Calibre
+
+- **GUI:** `Preferences -> Plugins -> Load plugin from file` -> select `calibre-xtc-crengine.zip`
+  -> restart Calibre.
+- **CLI:**
+
+```bash
+calibre-customize -a calibre-xtc-crengine.zip
+```
+
+## Usage
+
+### Calibre GUI
+
+1. Select a book and click **Convert books**.
+2. Choose **XTC** as the output format (top-right).
+3. Open **XTC Output** on the left sidebar to configure device, format mode (`xtc` or `xtch`),
+   typography, dithering, status bar, and preview pages live.
+4. Click **Save current settings as global defaults** to reuse settings across all books.
+
+### CLI (`ebook-convert`)
+
+```bash
+# Xteink X4 — 1-bit XTC, Russian + English hyphenation
+ebook-convert input.epub output_x4.xtc \
+  --xtc-device=xteink-x4 \
+  --xtc-output-mode=xtc \
+  --xtc-hyphenation=ru-ru,en-us
+
+# Xteink X3 — 2-bit grayscale XTCH, landscape-right, dark mode
+ebook-convert input.fb2 output_x3.xtc \
+  --xtc-device=xteink-x3 \
+  --xtc-output-mode=xtch \
+  --xtc-orientation=landscape-right \
+  --xtc-dark-mode
+```
+
+### Verify & Extract CLI Tools
+
+```bash
+# Validate container headers, metadata, 1-based chapters, page index, and XTG/XTH dataSize
+python3 tools/verify_xtc.py output_x4.xtc --verbose
+python3 tools/verify_xtc.py output_x3.xtc --json
+
+# Inspect metadata or extract PNG pages (1-based range spec)
+python3 tools/extract_xtc.py output_x4.xtc --info
+python3 tools/extract_xtc.py output_x3.xtc -o extracted/ -p 1-5,10
+```
 
 ## Inspiration & Alternatives
 
-Before starting this project from scratch, two excellent open-source tools were analyzed as
-inspiration and architectural references (no code or binaries were copied from either):
+Before starting this project from scratch, two open-source tools were analyzed as inspiration and
+architectural references (no code or binaries were copied from either):
 
 - **[bigbag/epub-to-xtc-converter](https://github.com/bigbag/epub-to-xtc-converter)** — great
   CREngine WASM rendering, live preview UX, Xteink X3/X4 presets, XTC/XTCH output, and hyphenation
@@ -56,52 +117,17 @@ inspiration and architectural references (no code or binaries were copied from e
   unified window with live preview, and does not provide convenient one-click saving of selected
   settings as global defaults for all books inside the conversion dialog.
 
-## CLI Tools (Available Now)
-
-### Verify an XTC or XTCH file
-
-```bash
-python3 tools/verify_xtc.py path/to/book.xtc
-python3 tools/verify_xtc.py path/to/book.xtch --json --verbose
-```
-
-Validates container header (`0x0100`, LE, flags, offsets), metadata (UTF-8 validity, NUL padding,
-`coverPage`, `chapterCount`, reserved bytes), chapters (1-based ranges, reserved bytes), page index
-contiguity, 22-byte XTG/XTH headers (`uint32 dataSize`), and exact file length.
-
-### Inspect metadata or extract pages as PNG
-
-```bash
-python3 tools/extract_xtc.py path/to/book.xtc --info
-python3 tools/extract_xtc.py path/to/book.xtch -o extracted/ -p 1-5,10
-```
-
 ## Development
-
-### Run tests and linter
 
 ```bash
 python3 -m pytest -v
-ruff check plugin tools tests
+ruff check plugin tools tests build_plugin.py
+node tests/test_wasm_node.mjs
 ```
 
-### Roadmap
-
-1. **Stage 1 (`feat/foundation-and-encoder`)** — Project setup, GPLv3 license, architecture docs,
-   constants, orientation model, streaming XTC/XTCH encoder, verifier/extractor tools, unit tests.
-2. **Stage 2 (`feat/crengine-ng-wasm`)** — Reproducible Docker + Emscripten build of the latest
-   official `crengine-ng` with `.pattern` hyphenation dictionaries and Node.js integration tests.
-3. **Stage 3 (`feat/calibre-mvp-pipeline`)** — Ephemeral `127.0.0.1:0` HTTP bridge to Qt WebEngine,
-   `OEBBook` packager, font manager, MVP Calibre plugin `.zip`, and headless `ebook-convert`.
-4. **Stage 4 (`feat/image-pipeline-and-overlays`)** — Dithering modes, status/progress bar with
-   chapter ticks, cover handling, dark mode, and full orientation support.
-5. **Stage 5 (`feat/gui-live-preview-and-globals`)** — Unified `QSplitter` settings + live preview
-   window, two-tier preview cache, and global defaults / per-book `xtc_*` reset.
-6. **Stage 6 (`feat/ci-and-release`)** — GitHub Actions CI, reproducible WASM build workflow,
-   benchmarks, and release polish.
-
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full technical design and binary format
-specification.
+specification, and [wasm-build/README.md](wasm-build/README.md) for rebuilding `crengine.wasm`
+from upstream `crengine-ng 0.9.15`.
 
 ## License
 

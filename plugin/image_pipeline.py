@@ -1,0 +1,392 @@
+"""Image post-processing pipeline for Xteink e-ink displays.
+
+Unifies conversion and live preview rendering:
+    8-bit grayscale -> status/progress bar -> dark mode -> dithering -> orientation rotation
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from PIL import Image, ImageDraw, ImageFont, ImageOps
+
+from .orientation import OrientationConfig
+
+# Normalized 4x4 Bayer matrix mapped to [0, 255].
+_BAYER_4X4: tuple[tuple[int, ...], ...] = (
+    (8, 136, 40, 168),
+    (200, 72, 232, 104),
+    (56, 184, 24, 152),
+    (248, 120, 216, 88),
+)
+
+_FONT_CANDIDATES: tuple[str, ...] = (
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    "/usr/share/fonts/TTF/DejaVuSans.ttf",
+    "/System/Library/Fonts/Helvetica.ttc",
+    "/System/Library/Fonts/SFNSText.ttf",
+    "C:\\Windows\\Fonts\\arial.ttf",
+)
+
+# 2-bit XTH grayscale levels matching the physical Xteink display LUT.
+_LEVELS_2BIT: tuple[int, int, int, int] = (0, 85, 170, 255)
+
+
+@dataclass(frozen=True)
+class ChapterSpan:
+    """0-based inclusive chapter range used by the status/progress bar."""
+
+    title: str
+    start_page: int
+    end_page: int
+
+
+@dataclass(frozen=True)
+class PipelineOptions:
+    """Rendering options shared by export and live preview."""
+
+    mode: str = "xtc"  # "xtc" (1-bit) or "xtch" (2-bit)
+    dither_mode: str = "floyd-steinberg"
+    dither_strength: float = 0.7
+    dark_mode: bool = False
+    dark_mode_invert_cover: bool = False
+    cover_fit: str = "contain"  # "contain" or "cover"
+    keep_cover_portrait: bool = True
+    show_page_number: bool = True
+    show_chapter_progress: bool = False
+    progress_percentage: bool = False
+    show_progress_bar: bool = True
+    progress_bar_ticks: bool = True
+    progress_position: str = "bottom"
+    progress_height: int = 24
+    progress_font_size: int = 14
+    margin_left: int = 16
+    margin_right: int = 16
+
+
+def _load_status_font(size_px: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+    for candidate in _FONT_CANDIDATES:
+        try:
+            return ImageFont.truetype(candidate, max(8, size_px))
+        except OSError:
+            continue
+    return ImageFont.load_default()
+
+
+def _find_chapter(chapters: list[ChapterSpan], page_index: int) -> ChapterSpan | None:
+    for ch in chapters:
+        if ch.start_page <= page_index <= ch.end_page:
+            return ch
+    return None
+
+
+def _quantize_val(val: float, bits: int) -> int:
+    if bits == 1:
+        return 255 if val >= 128.0 else 0
+    if val >= 192.0:
+        return 255
+    if val >= 128.0:
+        return 170
+    if val >= 64.0:
+        return 85
+    return 0
+
+
+def _apply_ordered_dither(img: Image.Image, bits: int, strength: float) -> Image.Image:
+    width, height = img.size
+    gray = img if img.mode == "L" else img.convert("L")
+    src = memoryview(gray.tobytes())
+    out = bytearray(width * height)
+    spread = (255.0 if bits == 1 else 85.0) * max(0.0, min(1.0, strength))
+
+    for y in range(height):
+        row_bayer = _BAYER_4X4[y & 3]
+        row_off = y * width
+        for x in range(width):
+            bayer_norm = (row_bayer[x & 3] - 128.0) / 256.0
+            adjusted = src[row_off + x] + bayer_norm * spread
+            out[row_off + x] = _quantize_val(adjusted, bits)
+
+    return Image.frombytes("L", (width, height), bytes(out))
+
+
+def _apply_error_diffusion(
+    img: Image.Image,
+    bits: int,
+    strength: float,
+    kernel: str,
+) -> Image.Image:
+    """Apply Floyd-Steinberg or Atkinson error diffusion to an 'L' image."""
+    gray = img if img.mode == "L" else img.convert("L")
+    width, height = gray.size
+    # Fast path for pure 1-bit Floyd-Steinberg at full strength via Pillow C code.
+    if bits == 1 and kernel == "floyd-steinberg" and strength >= 0.99:
+        return gray.convert("1", dither=Image.Dither.FLOYDSTEINBERG).convert("L")
+
+    buf = [float(v) for v in gray.tobytes()]
+    factor = max(0.0, min(1.0, strength))
+    if factor <= 0.0:
+        return apply_threshold(gray, bits)
+
+    if kernel == "atkinson":
+        # Atkinson diffuses 6/8 of the error for crisp high-contrast e-ink output.
+        for y in range(height):
+            row = y * width
+            for x in range(width):
+                idx = row + x
+                old = buf[idx]
+                new = float(_quantize_val(old, bits))
+                buf[idx] = new
+                err = (old - new) * factor / 8.0
+                if err == 0.0:
+                    continue
+                if x + 1 < width:
+                    buf[idx + 1] += err
+                if x + 2 < width:
+                    buf[idx + 2] += err
+                if y + 1 < height:
+                    next_row = idx + width
+                    if x > 0:
+                        buf[next_row - 1] += err
+                    buf[next_row] += err
+                    if x + 1 < width:
+                        buf[next_row + 1] += err
+                if y + 2 < height:
+                    buf[idx + width * 2] += err
+    else:
+        for y in range(height):
+            row = y * width
+            for x in range(width):
+                idx = row + x
+                old = buf[idx]
+                new = float(_quantize_val(old, bits))
+                buf[idx] = new
+                err = (old - new) * factor / 16.0
+                if err == 0.0:
+                    continue
+                if x + 1 < width:
+                    buf[idx + 1] += err * 7.0
+                if y + 1 < height:
+                    next_row = idx + width
+                    if x > 0:
+                        buf[next_row - 1] += err * 3.0
+                    buf[next_row] += err * 5.0
+                    if x + 1 < width:
+                        buf[next_row + 1] += err
+
+    out = bytes(max(0, min(255, int(v + 0.5))) for v in buf)
+    return Image.frombytes("L", (width, height), out)
+
+
+def apply_threshold(img: Image.Image, bits: int) -> Image.Image:
+    """Quantize grayscale image without dithering."""
+    gray = img if img.mode == "L" else img.convert("L")
+    if bits == 1:
+        lut = [255 if v >= 128 else 0 for v in range(256)]
+    else:
+        lut = [
+            255 if v >= 192 else 170 if v >= 128 else 85 if v >= 64 else 0
+            for v in range(256)
+        ]
+    return gray.point(lut)
+
+
+def apply_dithering(
+    img: Image.Image,
+    bits: int,
+    dither_mode: str = "floyd-steinberg",
+    strength: float = 0.7,
+) -> Image.Image:
+    """Quantize/dither grayscale image to 1-bit or 2-bit levels in mode 'L'."""
+    gray = img if img.mode == "L" else img.convert("L")
+    mode = dither_mode.lower()
+    if mode in ("threshold", "none", "crengine-images-only"):
+        return apply_threshold(gray, bits)
+    if mode == "ordered":
+        return _apply_ordered_dither(gray, bits, strength)
+    if mode == "atkinson":
+        return _apply_error_diffusion(gray, bits, strength, kernel="atkinson")
+    return _apply_error_diffusion(gray, bits, strength, kernel="floyd-steinberg")
+
+
+def any_status_enabled(opts: PipelineOptions) -> bool:
+    """Return True if any status bar / progress indicator element is enabled."""
+    return bool(
+        opts.show_page_number or opts.show_chapter_progress or opts.show_progress_bar
+    )
+
+
+def draw_status_bar(
+    gray_img: Image.Image,
+    page_index: int,
+    total_pages: int,
+    chapters: list[ChapterSpan],
+    opts: PipelineOptions,
+    font: ImageFont.FreeTypeFont | ImageFont.ImageFont | None = None,
+) -> Image.Image:
+    """Draw status/progress bar in black-on-white before optional dark-mode inversion.
+
+    Drawing on the light canvas first guarantees uniform inversion when dark mode
+    is enabled (no bright halo or mismatched bar background).
+    """
+    if not any_status_enabled(opts) or total_pages <= 0:
+        return gray_img
+
+    result = gray_img.copy()
+    width, height = result.size
+    bar_area_h = max(12, int(opts.progress_height))
+    draw = ImageDraw.Draw(result)
+
+    if opts.progress_position == "top":
+        area_top = 0
+        area_bottom = min(height, bar_area_h)
+    else:
+        area_top = max(0, height - bar_area_h)
+        area_bottom = height
+
+    # Clear reserved strip cleanly to white before drawing crisp black elements.
+    draw.rectangle([(0, area_top), (width - 1, area_bottom - 1)], fill=255)
+
+    left_x = max(0, min(width - 1, opts.margin_left))
+    right_x = max(left_x + 1, width - max(0, opts.margin_right))
+    status_font = font if font is not None else _load_status_font(opts.progress_font_size)
+
+    display_page = page_index + 1
+    parts: list[str] = []
+    if opts.show_page_number:
+        if opts.progress_percentage:
+            pct = int(round((display_page / total_pages) * 100))
+            parts.append(f"{pct}%")
+        else:
+            parts.append(f"{display_page}/{total_pages}")
+
+    if opts.show_chapter_progress:
+        ch = _find_chapter(chapters, page_index)
+        if ch is not None:
+            ch_total = max(1, ch.end_page - ch.start_page + 1)
+            ch_curr = page_index - ch.start_page + 1
+            if opts.progress_percentage:
+                pct = int(round((ch_curr / ch_total) * 100))
+                parts.append(f"Ch {pct}%")
+            else:
+                parts.append(f"Ch {ch_curr}/{ch_total}")
+
+    text_y = area_top + 1
+    if opts.show_progress_bar:
+        line_h = 3 if bar_area_h >= 20 else 2
+        if opts.progress_position == "top":
+            bar_y0 = area_bottom - line_h - 1
+            text_y = area_top + 1
+        else:
+            bar_y0 = area_top + 2
+            text_y = bar_y0 + line_h + 2
+        bar_y1 = min(area_bottom - 1, bar_y0 + line_h - 1)
+
+        # Bar track (1px black outline) and filled portion.
+        draw.rectangle([(left_x, bar_y0), (right_x, bar_y1)], fill=255, outline=0, width=1)
+        span_w = max(1, right_x - left_x)
+        fill_x = left_x + int(round(span_w * (display_page / total_pages)))
+        if fill_x > left_x:
+            draw.rectangle([(left_x, bar_y0), (min(right_x, fill_x), bar_y1)], fill=0)
+
+        # Chapter boundary tick marks.
+        if opts.progress_bar_ticks and chapters and total_pages > 1:
+            tick_top = max(area_top, bar_y0 - 2)
+            tick_bottom = min(area_bottom - 1, bar_y1 + 2)
+            for ch in chapters:
+                if 0 < ch.start_page < total_pages:
+                    tx = left_x + int(round(span_w * (ch.start_page / total_pages)))
+                    tx = max(left_x, min(right_x, tx))
+                    draw.line([(tx, tick_top), (tx, tick_bottom)], fill=0, width=1)
+    else:
+        bbox = draw.textbbox((0, 0), "0", font=status_font)
+        text_h = max(1, bbox[3] - bbox[1])
+        text_y = area_top + max(0, (bar_area_h - text_h) // 2)
+
+    if parts:
+        label = "  •  ".join(parts)
+        bbox = draw.textbbox((0, 0), label, font=status_font)
+        text_w = bbox[2] - bbox[0]
+        text_x = left_x if len(parts) == 1 and not opts.show_page_number else max(
+            left_x, right_x - text_w
+        )
+        draw.text((text_x, text_y), label, fill=0, font=status_font)
+
+    return result
+
+
+def prepare_cover_image(
+    cover_img: Image.Image,
+    orient: OrientationConfig,
+    opts: PipelineOptions,
+) -> Image.Image:
+    """Scale, optionally invert, dither, and orient a book cover for page 0."""
+    target_size = (
+        (orient.phys_width, orient.phys_height)
+        if (orient.is_landscape and opts.keep_cover_portrait)
+        else (orient.render_width, orient.render_height)
+    )
+
+    if cover_img.mode in ("RGBA", "LA") or (
+        cover_img.mode == "P" and "transparency" in cover_img.info
+    ):
+        rgba = cover_img.convert("RGBA")
+        bg = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+        gray = Image.alpha_composite(bg, rgba).convert("L")
+    else:
+        gray = cover_img.convert("L")
+
+    tw, th = target_size
+    if opts.cover_fit == "cover":
+        fitted = ImageOps.fit(gray, (tw, th), method=Image.Resampling.LANCZOS)
+    else:
+        contained = ImageOps.contain(gray, (tw, th), method=Image.Resampling.LANCZOS)
+        fitted = Image.new("L", (tw, th), 255)
+        offset_x = (tw - contained.width) // 2
+        offset_y = (th - contained.height) // 2
+        fitted.paste(contained, (offset_x, offset_y))
+
+    if opts.dark_mode and opts.dark_mode_invert_cover:
+        fitted = ImageOps.invert(fitted)
+
+    bits = 2 if opts.mode == "xtch" else 1
+    dither_mode = (
+        "floyd-steinberg"
+        if opts.dither_mode == "crengine-images-only"
+        else opts.dither_mode
+    )
+    processed = apply_dithering(
+        fitted, bits=bits, dither_mode=dither_mode, strength=opts.dither_strength
+    )
+
+    if orient.is_landscape and opts.keep_cover_portrait:
+        return processed
+    return orient.apply_to_image(processed)
+
+
+def process_page_image(
+    gray_img: Image.Image,
+    page_index: int,
+    total_pages: int,
+    chapters: list[ChapterSpan],
+    orient: OrientationConfig,
+    opts: PipelineOptions,
+    status_font: ImageFont.FreeTypeFont | ImageFont.ImageFont | None = None,
+) -> Image.Image:
+    """Process a single 8-bit grayscale CREngine page into final hardware orientation.
+
+    Order:
+        1. Status/progress bar (light canvas)
+        2. Dark mode inversion (inverts text + status bar uniformly)
+        3. Dithering / quantization (1-bit or 2-bit levels in mode 'L')
+        4. Orientation rotation to physical panel dimensions
+    """
+    img = gray_img if gray_img.mode == "L" else gray_img.convert("L")
+    img = draw_status_bar(img, page_index, total_pages, chapters, opts, font=status_font)
+    if opts.dark_mode:
+        img = ImageOps.invert(img)
+    bits = 2 if opts.mode == "xtch" else 1
+    img = apply_dithering(
+        img, bits=bits, dither_mode=opts.dither_mode, strength=opts.dither_strength
+    )
+    return orient.apply_to_image(img)

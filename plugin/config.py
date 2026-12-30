@@ -1,0 +1,924 @@
+"""Live preview widget and unified two-column configuration GUI for Calibre.
+
+Layout (inside QSplitter):
+- Left: compact scrollable grouped settings + "Save as global defaults" /
+  "Prefer global XTC settings" / "Clear per-book XTC overrides" controls.
+- Right: pinned live preview canvas with Fit / 1:1 pixel-perfect scaling,
+  page navigation, chapter dropdown, Text / Cover toggle, and Sample / Current Book.
+"""
+
+from __future__ import annotations
+
+import shutil
+import zipfile
+from io import BytesIO
+from pathlib import Path
+from typing import Any
+
+from PIL import Image
+
+from .constants import (
+    COVER_FIT_MODES,
+    DEVICE_PRESETS,
+    DITHER_MODES,
+    HYPHENATION_MODES,
+    ORIENTATIONS,
+    OUTPUT_MODES,
+    PLUGIN_COMMIT_NAME,
+    PROGRESS_POSITIONS,
+    TEXT_ALIGNMENTS,
+    resolve_device_dimensions,
+)
+from .font_manager import list_system_font_families, resolve_font_selection
+from .global_settings import (
+    clear_all_books_xtc_overrides,
+    clear_book_xtc_overrides,
+    get_prefer_global_settings,
+    load_global_xtc_defaults,
+    save_global_xtc_defaults,
+    set_prefer_global_settings,
+)
+from .image_pipeline import (
+    ChapterSpan,
+    PipelineOptions,
+    any_status_enabled,
+    prepare_cover_image,
+    process_page_image,
+)
+from .orientation import OrientationConfig
+from .resource_loader import materialize_resource
+from .wasm_host import CrengineWasmSession
+from .xtc_output import build_chapter_spans
+
+# All conversion option names registered by XTCOutputPlugin.
+ALL_XTC_OPTIONS: tuple[str, ...] = (
+    "xtc_device",
+    "xtc_width",
+    "xtc_height",
+    "xtc_output_mode",
+    "xtc_orientation",
+    "xtc_font_family",
+    "xtc_custom_font_path",
+    "xtc_font_size",
+    "xtc_font_weight",
+    "xtc_font_gamma",
+    "xtc_line_height",
+    "xtc_margin_left",
+    "xtc_margin_top",
+    "xtc_margin_right",
+    "xtc_margin_bottom",
+    "xtc_text_align",
+    "xtc_hyphenation",
+    "xtc_footnotes",
+    "xtc_embedded_styles",
+    "xtc_embedded_fonts",
+    "xtc_dither_mode",
+    "xtc_dither_strength",
+    "xtc_dark_mode",
+    "xtc_dark_mode_invert_cover",
+    "xtc_include_cover",
+    "xtc_cover_fit",
+    "xtc_keep_cover_portrait",
+    "xtc_show_page_number",
+    "xtc_show_chapter_progress",
+    "xtc_progress_percentage",
+    "xtc_show_progress_bar",
+    "xtc_progress_bar_ticks",
+    "xtc_progress_position",
+    "xtc_progress_height",
+    "xtc_progress_font_size",
+    "xtc_clean_epub_css",
+    "xtc_debug_dir",
+    "xtc_max_pages",
+    "xtc_start_spine",
+)
+
+
+def _qt_imports() -> dict[str, Any]:
+    try:
+        from qt.core import (
+            QCheckBox,
+            QComboBox,
+            QDoubleSpinBox,
+            QFileDialog,
+            QFormLayout,
+            QGridLayout,
+            QGroupBox,
+            QHBoxLayout,
+            QImage,
+            QLabel,
+            QLineEdit,
+            QMessageBox,
+            QPainter,
+            QPixmap,
+            QPushButton,
+            QScrollArea,
+            QSizePolicy,
+            QSpinBox,
+            QSplitter,
+            Qt,
+            QTimer,
+            QVBoxLayout,
+            QWidget,
+        )
+    except ImportError:
+        from PyQt6.QtCore import Qt, QTimer
+        from PyQt6.QtGui import QImage, QPainter, QPixmap
+        from PyQt6.QtWidgets import (
+            QCheckBox,
+            QComboBox,
+            QDoubleSpinBox,
+            QFileDialog,
+            QFormLayout,
+            QGridLayout,
+            QGroupBox,
+            QHBoxLayout,
+            QLabel,
+            QLineEdit,
+            QMessageBox,
+            QPushButton,
+            QScrollArea,
+            QSizePolicy,
+            QSpinBox,
+            QSplitter,
+            QVBoxLayout,
+            QWidget,
+        )
+    return {
+        "QCheckBox": QCheckBox,
+        "QComboBox": QComboBox,
+        "QDoubleSpinBox": QDoubleSpinBox,
+        "QFileDialog": QFileDialog,
+        "QFormLayout": QFormLayout,
+        "QGridLayout": QGridLayout,
+        "QGroupBox": QGroupBox,
+        "QHBoxLayout": QHBoxLayout,
+        "QImage": QImage,
+        "QLabel": QLabel,
+        "QLineEdit": QLineEdit,
+        "QMessageBox": QMessageBox,
+        "QPainter": QPainter,
+        "QPixmap": QPixmap,
+        "QPushButton": QPushButton,
+        "QScrollArea": QScrollArea,
+        "QSizePolicy": QSizePolicy,
+        "QSpinBox": QSpinBox,
+        "QSplitter": QSplitter,
+        "Qt": Qt,
+        "QTimer": QTimer,
+        "QVBoxLayout": QVBoxLayout,
+        "QWidget": QWidget,
+    }
+
+
+def _pil_to_qpixmap(img: Image.Image, QImage: Any, QPixmap: Any) -> Any:
+    rgba = img.convert("RGBA")
+    data = rgba.tobytes("raw", "RGBA")
+    qimg = QImage(data, rgba.width, rgba.height, rgba.width * 4, QImage.Format.Format_RGBA8888)
+    # Copy ensures qimg does not dangle after Python frees `data`.
+    return QPixmap.fromImage(qimg.copy())
+
+
+def build_plugin_widget_class() -> type:
+    """Construct PluginWidget lazily so pure-Python tests do not require Calibre/Qt."""
+    from calibre.gui2.convert import Widget
+
+    qt = _qt_imports()
+    QCheckBox = qt["QCheckBox"]
+    QComboBox = qt["QComboBox"]
+    QDoubleSpinBox = qt["QDoubleSpinBox"]
+    QFileDialog = qt["QFileDialog"]
+    QFormLayout = qt["QFormLayout"]
+    QGridLayout = qt["QGridLayout"]
+    QGroupBox = qt["QGroupBox"]
+    QHBoxLayout = qt["QHBoxLayout"]
+    QImage = qt["QImage"]
+    QLabel = qt["QLabel"]
+    QLineEdit = qt["QLineEdit"]
+    QMessageBox = qt["QMessageBox"]
+    QPainter = qt["QPainter"]
+    QPixmap = qt["QPixmap"]
+    QPushButton = qt["QPushButton"]
+    QScrollArea = qt["QScrollArea"]
+    QSizePolicy = qt["QSizePolicy"]
+    QSpinBox = qt["QSpinBox"]
+    QSplitter = qt["QSplitter"]
+    Qt = qt["Qt"]
+    QTimer = qt["QTimer"]
+    QVBoxLayout = qt["QVBoxLayout"]
+    QWidget = qt["QWidget"]
+
+    class PreviewCanvas(QWidget):
+        """Crisp device-aspect canvas supporting Fit and 1:1 pixel-perfect modes."""
+
+        def __init__(self, parent: Any = None) -> None:
+            super().__init__(parent)
+            self._pixmap: Any = None
+            self._fit_mode = True
+            self._status_text = "Preview loading..."
+            self.setMinimumSize(260, 360)
+            self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+
+        def set_pixmap(self, pixmap: Any) -> None:
+            self._pixmap = pixmap
+            self._status_text = ""
+            if not self._fit_mode and pixmap is not None:
+                dpr = self.devicePixelRatioF() or 1.0
+                self.setMinimumSize(int(pixmap.width() / dpr), int(pixmap.height() / dpr))
+            else:
+                self.setMinimumSize(260, 360)
+            self.update()
+
+        def set_status(self, text: str) -> None:
+            self._status_text = text
+            self.update()
+
+        def set_fit_mode(self, fit: bool) -> None:
+            self._fit_mode = fit
+            if self._pixmap is not None:
+                self.set_pixmap(self._pixmap)
+            else:
+                self.update()
+
+        def paintEvent(self, event: Any) -> None:  # noqa: N802
+            painter = QPainter(self)
+            painter.fillRect(self.rect(), self.palette().window())
+            if self._pixmap is None or self._pixmap.isNull():
+                painter.drawText(
+                    self.rect(),
+                    Qt.AlignmentFlag.AlignCenter,
+                    self._status_text or "No preview available",
+                )
+                return
+
+            if self._fit_mode:
+                scaled = self._pixmap.scaled(
+                    max(1, self.width() - 16),
+                    max(1, self.height() - 16),
+                    Qt.AspectRatioMode.KeepAspectRatio,
+                    Qt.TransformationMode.SmoothTransformation,
+                )
+                x = (self.width() - scaled.width()) // 2
+                y = (self.height() - scaled.height()) // 2
+                painter.drawPixmap(x, y, scaled)
+            else:
+                dpr = self.devicePixelRatioF() or 1.0
+                target_w = int(self._pixmap.width() / dpr)
+                target_h = int(self._pixmap.height() / dpr)
+                x = max(0, (self.width() - target_w) // 2)
+                y = max(0, (self.height() - target_h) // 2)
+                self._pixmap.setDevicePixelRatio(dpr)
+                painter.drawPixmap(x, y, self._pixmap)
+                painter.drawRect(x - 1, y - 1, target_w + 1, target_h + 1)
+
+    class XTCPluginWidget(Widget):
+        """Unified settings + live preview configuration pane for Calibre."""
+
+        TITLE = "XTC Output"
+        HELP = "Convert books to XTC (1-bit) or XTCH (2-bit) using crengine-ng WASM"
+        COMMIT_NAME = PLUGIN_COMMIT_NAME
+        ICON = "convert.png"
+
+        def __init__(
+            self,
+            parent: Any,
+            get_option: Any,
+            get_help: Any,
+            db: Any = None,
+            book_id: Any = None,
+        ) -> None:
+            self.db = db
+            self.book_id = book_id
+            self._session: CrengineWasmSession | None = None
+            self._preview_work_dir: Path | None = None
+            self._loaded_source_key: str | None = None
+            self._loaded_font_key: str | None = None
+            self._last_layout_key: tuple[Any, ...] | None = None
+            self._cached_gray_key: tuple[Any, ...] | None = None
+            self._cached_gray_img: Image.Image | None = None
+            self._toc_entries: list[dict[str, Any]] = []
+            self._chapters: list[ChapterSpan] = []
+            self._doc_pages = 0
+            self._current_page = 0
+            self._cover_image: Image.Image | None = None
+            self._preview_closed = False
+
+            Widget.__init__(self, parent, list(ALL_XTC_OPTIONS))
+            self.initialize_options(get_option, get_help, db, book_id)
+
+            # Respect "prefer global XTC settings" over stale per-book xtc_* specifics.
+            if self.db is not None and self.book_id is not None and get_prefer_global_settings():
+                global_vals = load_global_xtc_defaults()
+                if global_vals:
+                    self.apply_recommendations(global_vals)
+
+            self._sync_custom_dims_enabled()
+            self._init_preview_timer()
+            QTimer.singleShot(150, self._refresh_preview)
+
+        def setupUi(self, widget: Any) -> None:  # noqa: N802
+            root = QHBoxLayout(widget)
+            root.setContentsMargins(0, 0, 0, 0)
+            splitter = QSplitter(Qt.Orientation.Horizontal, widget)
+            root.addWidget(splitter)
+
+            # Left: scrollable grouped controls
+            scroll = QScrollArea(splitter)
+            scroll.setWidgetResizable(True)
+            scroll.setMinimumWidth(390)
+            left = QWidget()
+            left_layout = QVBoxLayout(left)
+            left_layout.setSpacing(6)
+            scroll.setWidget(left)
+
+            # 1. Device & Output
+            dev_group = QGroupBox("Device && Output")
+            dev_form = QFormLayout(dev_group)
+            self.opt_xtc_device = QComboBox()
+            self.opt_xtc_device.addItems(list(DEVICE_PRESETS.keys()))
+            self.opt_xtc_device.currentTextChanged.connect(
+                lambda _: self._sync_custom_dims_enabled()
+            )
+            dev_form.addRow("Device:", self.opt_xtc_device)
+
+            self.opt_xtc_output_mode = QComboBox()
+            self.opt_xtc_output_mode.addItems(list(OUTPUT_MODES))
+            dev_form.addRow("Format Mode:", self.opt_xtc_output_mode)
+
+            dims_row = QHBoxLayout()
+            self.opt_xtc_width = QSpinBox()
+            self.opt_xtc_width.setRange(64, 4096)
+            self.opt_xtc_width.setSuffix(" px")
+            self.opt_xtc_height = QSpinBox()
+            self.opt_xtc_height.setRange(64, 4096)
+            self.opt_xtc_height.setSuffix(" px")
+            dims_row.addWidget(self.opt_xtc_width)
+            dims_row.addWidget(QLabel("×"))
+            dims_row.addWidget(self.opt_xtc_height)
+            dev_form.addRow("Custom Size:", dims_row)
+
+            self.opt_xtc_orientation = QComboBox()
+            self.opt_xtc_orientation.addItems(list(ORIENTATIONS))
+            dev_form.addRow("Orientation:", self.opt_xtc_orientation)
+            left_layout.addWidget(dev_group)
+
+            # 2. Font & Typography
+            font_group = QGroupBox("Font && Typography")
+            font_form = QFormLayout(font_group)
+            self.opt_xtc_font_family = QComboBox()
+            self.opt_xtc_font_family.setEditable(True)
+            self.opt_xtc_font_family.addItems(list_system_font_families())
+            font_form.addRow("Font Family:", self.opt_xtc_font_family)
+
+            font_file_row = QHBoxLayout()
+            self.opt_xtc_custom_font_path = QLineEdit()
+            self.opt_xtc_custom_font_path.setPlaceholderText("Optional .ttf / .otf / .ttc path")
+            browse_font = QPushButton("Browse...")
+            browse_font.clicked.connect(self._browse_font_file)
+            font_file_row.addWidget(self.opt_xtc_custom_font_path)
+            font_file_row.addWidget(browse_font)
+            font_form.addRow("Custom Font:", font_file_row)
+
+            self.opt_xtc_font_size = QSpinBox()
+            self.opt_xtc_font_size.setRange(10, 96)
+            self.opt_xtc_font_size.setSuffix(" px")
+            font_form.addRow("Font Size:", self.opt_xtc_font_size)
+
+            self.opt_xtc_font_weight = QSpinBox()
+            self.opt_xtc_font_weight.setRange(100, 900)
+            self.opt_xtc_font_weight.setSingleStep(50)
+            font_form.addRow("Font Weight:", self.opt_xtc_font_weight)
+
+            self.opt_xtc_font_gamma = QDoubleSpinBox()
+            self.opt_xtc_font_gamma.setRange(0.30, 4.00)
+            self.opt_xtc_font_gamma.setSingleStep(0.10)
+            self.opt_xtc_font_gamma.setDecimals(2)
+            font_form.addRow("Font Gamma:", self.opt_xtc_font_gamma)
+
+            self.opt_xtc_line_height = QSpinBox()
+            self.opt_xtc_line_height.setRange(80, 250)
+            self.opt_xtc_line_height.setSuffix(" %")
+            font_form.addRow("Line Spacing:", self.opt_xtc_line_height)
+            left_layout.addWidget(font_group)
+
+            # 3. Margins & Alignment
+            margin_group = QGroupBox("Margins (px) && Layout")
+            margin_vbox = QVBoxLayout(margin_group)
+            mgrid = QGridLayout()
+
+            def _mspin() -> Any:
+                s = QSpinBox()
+                s.setRange(0, 200)
+                s.setFixedWidth(68)
+                return s
+
+            self.opt_xtc_margin_top = _mspin()
+            self.opt_xtc_margin_left = _mspin()
+            self.opt_xtc_margin_right = _mspin()
+            self.opt_xtc_margin_bottom = _mspin()
+            mgrid.addWidget(self.opt_xtc_margin_top, 0, 1, Qt.AlignmentFlag.AlignCenter)
+            mgrid.addWidget(self.opt_xtc_margin_left, 1, 0, Qt.AlignmentFlag.AlignRight)
+            mgrid.addWidget(self.opt_xtc_margin_right, 1, 2, Qt.AlignmentFlag.AlignLeft)
+            mgrid.addWidget(self.opt_xtc_margin_bottom, 2, 1, Qt.AlignmentFlag.AlignCenter)
+            margin_vbox.addLayout(mgrid)
+
+            layout_form = QFormLayout()
+            self.opt_xtc_text_align = QComboBox()
+            self.opt_xtc_text_align.addItems(list(TEXT_ALIGNMENTS))
+            layout_form.addRow("Text Align:", self.opt_xtc_text_align)
+
+            self.opt_xtc_hyphenation = QComboBox()
+            self.opt_xtc_hyphenation.addItems(list(HYPHENATION_MODES))
+            layout_form.addRow("Hyphenation:", self.opt_xtc_hyphenation)
+
+            self.opt_xtc_footnotes = QCheckBox("Render footnotes at bottom of page")
+            layout_form.addRow(self.opt_xtc_footnotes)
+            self.opt_xtc_embedded_styles = QCheckBox("Use publisher CSS styles")
+            layout_form.addRow(self.opt_xtc_embedded_styles)
+            self.opt_xtc_embedded_fonts = QCheckBox("Use embedded EPUB fonts")
+            layout_form.addRow(self.opt_xtc_embedded_fonts)
+            margin_vbox.addLayout(layout_form)
+            left_layout.addWidget(margin_group)
+
+            # 4. Dithering & Dark Mode
+            img_group = QGroupBox("Rendering && Dark Mode")
+            img_form = QFormLayout(img_group)
+            self.opt_xtc_dither_mode = QComboBox()
+            self.opt_xtc_dither_mode.addItems(list(DITHER_MODES))
+            img_form.addRow("Dithering:", self.opt_xtc_dither_mode)
+
+            self.opt_xtc_dither_strength = QDoubleSpinBox()
+            self.opt_xtc_dither_strength.setRange(0.0, 1.0)
+            self.opt_xtc_dither_strength.setSingleStep(0.1)
+            self.opt_xtc_dither_strength.setDecimals(2)
+            img_form.addRow("Dither Strength:", self.opt_xtc_dither_strength)
+
+            self.opt_xtc_dark_mode = QCheckBox("Dark mode (invert page and status bar)")
+            img_form.addRow(self.opt_xtc_dark_mode)
+            self.opt_xtc_dark_mode_invert_cover = QCheckBox("Invert cover in dark mode")
+            img_form.addRow(self.opt_xtc_dark_mode_invert_cover)
+            left_layout.addWidget(img_group)
+
+            # 5. Cover & Cleanup
+            cov_group = QGroupBox("Cover && Preprocessing")
+            cov_form = QFormLayout(cov_group)
+            self.opt_xtc_include_cover = QCheckBox("Include cover as first page")
+            cov_form.addRow(self.opt_xtc_include_cover)
+            self.opt_xtc_cover_fit = QComboBox()
+            self.opt_xtc_cover_fit.addItems(list(COVER_FIT_MODES))
+            cov_form.addRow("Cover Fit:", self.opt_xtc_cover_fit)
+            self.opt_xtc_keep_cover_portrait = QCheckBox("Keep cover portrait in landscape mode")
+            cov_form.addRow(self.opt_xtc_keep_cover_portrait)
+            self.opt_xtc_clean_epub_css = QCheckBox("Sanitize problematic EPUB CSS/data URIs")
+            cov_form.addRow(self.opt_xtc_clean_epub_css)
+            left_layout.addWidget(cov_group)
+
+            # 6. Status / Progress Bar
+            prog_group = QGroupBox("Status && Progress Bar")
+            prog_form = QFormLayout(prog_group)
+            self.opt_xtc_show_page_number = QCheckBox("Show book page number")
+            prog_form.addRow(self.opt_xtc_show_page_number)
+            self.opt_xtc_show_chapter_progress = QCheckBox("Show chapter progress")
+            prog_form.addRow(self.opt_xtc_show_chapter_progress)
+            self.opt_xtc_progress_percentage = QCheckBox("Show progress as percentage")
+            prog_form.addRow(self.opt_xtc_progress_percentage)
+            self.opt_xtc_show_progress_bar = QCheckBox("Show progress bar")
+            prog_form.addRow(self.opt_xtc_show_progress_bar)
+            self.opt_xtc_progress_bar_ticks = QCheckBox("Show chapter ticks on progress bar")
+            prog_form.addRow(self.opt_xtc_progress_bar_ticks)
+            self.opt_xtc_progress_position = QComboBox()
+            self.opt_xtc_progress_position.addItems(list(PROGRESS_POSITIONS))
+            prog_form.addRow("Position:", self.opt_xtc_progress_position)
+            self.opt_xtc_progress_height = QSpinBox()
+            self.opt_xtc_progress_height.setRange(16, 48)
+            self.opt_xtc_progress_height.setSuffix(" px")
+            prog_form.addRow("Bar Height:", self.opt_xtc_progress_height)
+            self.opt_xtc_progress_font_size = QSpinBox()
+            self.opt_xtc_progress_font_size.setRange(8, 28)
+            self.opt_xtc_progress_font_size.setSuffix(" px")
+            prog_form.addRow("Bar Font Size:", self.opt_xtc_progress_font_size)
+            left_layout.addWidget(prog_group)
+
+            # 7. Global Defaults Management
+            glob_group = QGroupBox("Global Defaults (All Books)")
+            glob_layout = QVBoxLayout(glob_group)
+            self.chk_prefer_global = QCheckBox("Prioritize global XTC defaults over per-book saved")
+            self.chk_prefer_global.setChecked(get_prefer_global_settings())
+            self.chk_prefer_global.toggled.connect(self._on_toggle_prefer_global)
+            glob_layout.addWidget(self.chk_prefer_global)
+
+            btn_save_global = QPushButton("Save current settings as global defaults")
+            btn_save_global.clicked.connect(self._save_as_global_defaults)
+            glob_layout.addWidget(btn_save_global)
+
+            reset_row = QHBoxLayout()
+            btn_reset_book = QPushButton("Reset this book XTC")
+            btn_reset_book.clicked.connect(self._reset_current_book_overrides)
+            btn_reset_all = QPushButton("Reset ALL books XTC")
+            btn_reset_all.clicked.connect(self._reset_all_books_overrides)
+            reset_row.addWidget(btn_reset_book)
+            reset_row.addWidget(btn_reset_all)
+            glob_layout.addLayout(reset_row)
+            left_layout.addWidget(glob_group)
+
+            # 8. Debug Options (automatically excluded from global defaults)
+            dbg_group = QGroupBox("Debug (Excluded from Global Defaults)")
+            dbg_form = QFormLayout(dbg_group)
+            self.opt_xtc_debug_dir = QLineEdit()
+            self.opt_xtc_debug_dir.setPlaceholderText("Optional folder for PNG dumps")
+            dbg_form.addRow("Debug Dir:", self.opt_xtc_debug_dir)
+            self.opt_xtc_max_pages = QSpinBox()
+            self.opt_xtc_max_pages.setRange(0, 9999)
+            self.opt_xtc_max_pages.setSpecialValueText("Unlimited")
+            dbg_form.addRow("Max Pages:", self.opt_xtc_max_pages)
+            self.opt_xtc_start_spine = QSpinBox()
+            self.opt_xtc_start_spine.setRange(0, 999)
+            self.opt_xtc_start_spine.setSpecialValueText("Beginning")
+            dbg_form.addRow("Start Spine:", self.opt_xtc_start_spine)
+            left_layout.addWidget(dbg_group)
+            left_layout.addStretch()
+
+            # Right: pinned live preview pane
+            right = QWidget(splitter)
+            right_layout = QVBoxLayout(right)
+            right_layout.setContentsMargins(6, 0, 0, 0)
+
+            top_bar = QHBoxLayout()
+            self.preview_source = QComboBox()
+            self.preview_source.addItem("Sample (RU/EN)", "sample")
+            if self.db is not None and self.book_id is not None:
+                self.preview_source.addItem("Current Book", "book")
+            self.preview_source.currentIndexChanged.connect(self._on_source_changed)
+            top_bar.addWidget(QLabel("Source:"))
+            top_bar.addWidget(self.preview_source)
+
+            self.preview_view_mode = QComboBox()
+            self.preview_view_mode.addItems(["Text", "Cover"])
+            self.preview_view_mode.currentIndexChanged.connect(self._refresh_preview)
+            top_bar.addWidget(self.preview_view_mode)
+
+            self.preview_scale = QComboBox()
+            self.preview_scale.addItems(["Fit", "1:1"])
+            self.preview_scale.currentIndexChanged.connect(self._on_scale_changed)
+            top_bar.addWidget(self.preview_scale)
+            right_layout.addLayout(top_bar)
+
+            self.preview_scroll = QScrollArea()
+            self.preview_scroll.setWidgetResizable(True)
+            self.preview_canvas = PreviewCanvas()
+            self.preview_scroll.setWidget(self.preview_canvas)
+            right_layout.addWidget(self.preview_scroll, stretch=1)
+
+            nav_bar = QHBoxLayout()
+            self.btn_prev = QPushButton("◀ Prev")
+            self.btn_prev.setMaximumWidth(82)
+            self.btn_prev.clicked.connect(lambda: self._step_page(-1))
+            self.lbl_page = QLabel("Page - / -")
+            self.lbl_page.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            self.lbl_page.setMinimumWidth(88)
+            self.btn_next = QPushButton("Next ▶")
+            self.btn_next.setMaximumWidth(82)
+            self.btn_next.clicked.connect(lambda: self._step_page(1))
+            self.chapter_combo = QComboBox()
+            self.chapter_combo.setSizeAdjustPolicy(
+                QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+            )
+            self.chapter_combo.setMinimumContentsLength(10)
+            self.chapter_combo.currentIndexChanged.connect(self._on_chapter_selected)
+            nav_bar.addWidget(self.btn_prev)
+            nav_bar.addWidget(self.lbl_page)
+            nav_bar.addWidget(self.btn_next)
+            nav_bar.addWidget(self.chapter_combo, stretch=1)
+            right_layout.addLayout(nav_bar)
+
+            splitter.setStretchFactor(0, 0)
+            splitter.setStretchFactor(1, 1)
+            splitter.setSizes([430, 520])
+
+        def _init_preview_timer(self) -> None:
+            self._debounce_timer = QTimer(self)
+            self._debounce_timer.setSingleShot(True)
+            self._debounce_timer.setInterval(200)
+            self._debounce_timer.timeout.connect(self._refresh_preview)
+            self.changed_signal.connect(self._schedule_preview)
+
+        def _schedule_preview(self) -> None:
+            if not self._preview_closed:
+                self._debounce_timer.start()
+
+        def _sync_custom_dims_enabled(self) -> None:
+            is_custom = self.opt_xtc_device.currentText() == "custom"
+            self.opt_xtc_width.setEnabled(is_custom)
+            self.opt_xtc_height.setEnabled(is_custom)
+
+        def _browse_font_file(self) -> None:
+            path, _ = QFileDialog.getOpenFileName(
+                self,
+                "Select Font File",
+                "",
+                "Fonts (*.ttf *.otf *.ttc);;All Files (*)",
+            )
+            if path:
+                self.opt_xtc_custom_font_path.setText(path)
+
+        def _on_toggle_prefer_global(self, checked: bool) -> None:
+            try:
+                set_prefer_global_settings(checked)
+            except Exception as exc:
+                QMessageBox.warning(self, "Error", f"Failed to save preference: {exc}")
+
+        def _save_as_global_defaults(self) -> None:
+            recs = self.create_recommendations()
+            saved = save_global_xtc_defaults(recs)
+            QMessageBox.information(
+                self,
+                "Global Defaults Saved",
+                f"Saved {len(saved)} XTC setting(s) as global defaults for all books.\n"
+                "(Debug options were excluded automatically.)",
+            )
+
+        def _reset_current_book_overrides(self) -> None:
+            if self.db is None or self.book_id is None:
+                QMessageBox.information(self, "Reset", "No individual book is open.")
+                return
+            removed = clear_book_xtc_overrides(self.db, self.book_id)
+            QMessageBox.information(
+                self,
+                "Reset Complete",
+                f"Cleared {removed} saved per-book XTC override(s) for this book.",
+            )
+
+        def _reset_all_books_overrides(self) -> None:
+            if self.db is None:
+                QMessageBox.information(self, "Reset", "No library database available.")
+                return
+            books, removed = clear_all_books_xtc_overrides(self.db)
+            QMessageBox.information(
+                self,
+                "Reset Complete",
+                f"Cleared {removed} XTC override(s) across {books} book(s).",
+            )
+
+        def _on_source_changed(self) -> None:
+            self._loaded_source_key = None
+            self._cached_gray_key = None
+            self._current_page = 0
+            self._refresh_preview()
+
+        def _on_scale_changed(self) -> None:
+            self.preview_canvas.set_fit_mode(self.preview_scale.currentText() == "Fit")
+
+        def _step_page(self, delta: int) -> None:
+            if self._doc_pages <= 0:
+                return
+            target = max(0, min(self._doc_pages - 1, self._current_page + delta))
+            if target != self._current_page:
+                self._current_page = target
+                self._cached_gray_key = None
+                self._refresh_preview()
+
+        def _on_chapter_selected(self, idx: int) -> None:
+            if 0 <= idx < len(self._toc_entries):
+                page = int(self._toc_entries[idx].get("page", 0))
+                if page != self._current_page and 0 <= page < self._doc_pages:
+                    self._current_page = page
+                    self._cached_gray_key = None
+                    self._refresh_preview()
+
+        def _resolve_preview_source(self) -> tuple[str, Path | None, Image.Image | None]:
+            source = self.preview_source.currentData()
+            if source == "book" and self.db is not None and self.book_id is not None:
+                try:
+                    cover_path = self.db.new_api.cover(self.book_id, as_path=True)
+                    cover_img = Image.open(cover_path) if cover_path else None
+                    if cover_img is not None:
+                        cover_img.load()
+                except Exception:
+                    cover_img = None
+
+                # Prefer EPUB directly when available for instant preview.
+                try:
+                    fmt_path = self.db.new_api.format_abspath(self.book_id, "EPUB")
+                    if fmt_path and Path(fmt_path).is_file():
+                        return f"book:{self.book_id}:epub", Path(fmt_path), cover_img
+                except Exception:
+                    pass
+                return f"book:{self.book_id}:none", None, cover_img
+
+            try:
+                sample_path = materialize_resource("sample/sample.epub")
+            except FileNotFoundError:
+                return "none", None, None
+
+            sample_cover: Image.Image | None = None
+            try:
+                with zipfile.ZipFile(sample_path, "r") as zf:
+                    if "OEBPS/cover.png" in zf.namelist():
+                        img = Image.open(BytesIO(zf.read("OEBPS/cover.png")))
+                        img.load()
+                        sample_cover = img
+            except Exception:
+                sample_cover = None
+            return "sample", sample_path, sample_cover
+
+        def _refresh_preview(self) -> None:
+            if self._preview_closed:
+                return
+            try:
+                recs = self.create_recommendations()
+                device = str(recs["xtc_device"])
+                width, height = resolve_device_dimensions(
+                    device, int(recs["xtc_width"]), int(recs["xtc_height"])
+                )
+                orient = OrientationConfig.from_dimensions(
+                    width, height, str(recs["xtc_orientation"])
+                )
+                pipe_opts = PipelineOptions(
+                    mode=str(recs["xtc_output_mode"]),
+                    dither_mode=str(recs["xtc_dither_mode"]),
+                    dither_strength=float(recs["xtc_dither_strength"]),
+                    dark_mode=bool(recs["xtc_dark_mode"]),
+                    dark_mode_invert_cover=bool(recs["xtc_dark_mode_invert_cover"]),
+                    cover_fit=str(recs["xtc_cover_fit"]),
+                    keep_cover_portrait=bool(recs["xtc_keep_cover_portrait"]),
+                    show_page_number=bool(recs["xtc_show_page_number"]),
+                    show_chapter_progress=bool(recs["xtc_show_chapter_progress"]),
+                    progress_percentage=bool(recs["xtc_progress_percentage"]),
+                    show_progress_bar=bool(recs["xtc_show_progress_bar"]),
+                    progress_bar_ticks=bool(recs["xtc_progress_bar_ticks"]),
+                    progress_position=str(recs["xtc_progress_position"]),
+                    progress_height=int(recs["xtc_progress_height"]),
+                    progress_font_size=int(recs["xtc_progress_font_size"]),
+                    margin_left=int(recs["xtc_margin_left"]),
+                    margin_right=int(recs["xtc_margin_right"]),
+                )
+
+                source_key, epub_path, cover_img = self._resolve_preview_source()
+                self._cover_image = cover_img
+
+                if self.preview_view_mode.currentText() == "Cover":
+                    if cover_img is None:
+                        self.preview_canvas.set_pixmap(None)
+                        self.preview_canvas.set_status("No cover image for selected source")
+                        return
+                    img = prepare_cover_image(cover_img, orient, pipe_opts)
+                    self.preview_canvas.set_pixmap(_pil_to_qpixmap(img, QImage, QPixmap))
+                    self.lbl_page.setText("Cover")
+                    return
+
+                if epub_path is None:
+                    self.preview_canvas.set_pixmap(None)
+                    self.preview_canvas.set_status(
+                        "Preview uses EPUB directly. Switch to Sample or add an EPUB format."
+                    )
+                    return
+
+                if self._session is None:
+                    self._session = CrengineWasmSession(timeout=30.0)
+                    self._session.start()
+
+                font_face, font_entries = resolve_font_selection(
+                    recs.get("xtc_font_family"), recs.get("xtc_custom_font_path")
+                )
+                font_key = f"{font_face}:{','.join(e.filename for e in font_entries)}"
+                if font_key != self._loaded_font_key:
+                    for entry in font_entries:
+                        if entry.path.parent.name == "fonts" and entry.filename.startswith(
+                            "DejaVu"
+                        ):
+                            continue
+                        self._session.register_font(entry.path, filename=entry.filename)
+                    self._loaded_font_key = font_key
+
+                m_left = int(recs["xtc_margin_left"])
+                m_top = int(recs["xtc_margin_top"])
+                m_right = int(recs["xtc_margin_right"])
+                m_bottom = int(recs["xtc_margin_bottom"])
+                if any_status_enabled(pipe_opts):
+                    if pipe_opts.progress_position == "top":
+                        m_top += pipe_opts.progress_height
+                    else:
+                        m_bottom += pipe_opts.progress_height
+
+                cre_settings = {
+                    "width": orient.render_width,
+                    "height": orient.render_height,
+                    "margins": {
+                        "left": m_left,
+                        "top": m_top,
+                        "right": m_right,
+                        "bottom": m_bottom,
+                    },
+                    "fontFace": font_face,
+                    "fallbackFonts": "DejaVu Serif",
+                    "fontSize": int(recs["xtc_font_size"]),
+                    "fontWeight": int(recs["xtc_font_weight"]),
+                    "fontGamma": float(recs["xtc_font_gamma"]),
+                    "fontHinting": 1,
+                    "lineHeight": int(recs["xtc_line_height"]),
+                    "textAlign": str(recs["xtc_text_align"]),
+                    "hyphenation": str(recs["xtc_hyphenation"]),
+                    "footnotes": bool(recs["xtc_footnotes"]),
+                    "embeddedStyles": bool(recs["xtc_embedded_styles"]),
+                    "embeddedFonts": bool(recs["xtc_embedded_fonts"]),
+                }
+
+                layout_key = (
+                    source_key,
+                    font_key,
+                    orient.render_width,
+                    orient.render_height,
+                    m_left,
+                    m_top,
+                    m_right,
+                    m_bottom,
+                    cre_settings["fontSize"],
+                    cre_settings["fontWeight"],
+                    cre_settings["fontGamma"],
+                    cre_settings["lineHeight"],
+                    cre_settings["textAlign"],
+                    cre_settings["hyphenation"],
+                    cre_settings["footnotes"],
+                    cre_settings["embeddedStyles"],
+                    cre_settings["embeddedFonts"],
+                )
+
+                if source_key != self._loaded_source_key:
+                    res = self._session.load_epub(epub_path, settings=cre_settings)
+                    self._loaded_source_key = source_key
+                    self._last_layout_key = layout_key
+                    self._cached_gray_key = None
+                    self._doc_pages = int(res.get("pageCount", 0))
+                    self._toc_entries = list(res.get("toc") or [])
+                    self._update_chapter_combo()
+                elif layout_key != self._last_layout_key:
+                    res = self._session.apply_settings(cre_settings)
+                    self._last_layout_key = layout_key
+                    self._cached_gray_key = None
+                    self._doc_pages = int(res.get("pageCount", 0))
+                    self._toc_entries = list(res.get("toc") or [])
+                    self._update_chapter_combo()
+
+                if self._doc_pages <= 0:
+                    self.preview_canvas.set_pixmap(None)
+                    self.preview_canvas.set_status("Document has 0 pages")
+                    return
+
+                self._current_page = max(0, min(self._doc_pages - 1, self._current_page))
+                self._chapters = build_chapter_spans(self._toc_entries, self._doc_pages)
+
+                gray_key = (layout_key, self._current_page)
+                if gray_key != self._cached_gray_key or self._cached_gray_img is None:
+                    self._cached_gray_img = self._session.render_page_gray8(self._current_page)
+                    self._cached_gray_key = gray_key
+
+                final_img = process_page_image(
+                    self._cached_gray_img,
+                    page_index=self._current_page,
+                    total_pages=self._doc_pages,
+                    chapters=self._chapters,
+                    orient=orient,
+                    opts=pipe_opts,
+                )
+                self.preview_canvas.set_pixmap(_pil_to_qpixmap(final_img, QImage, QPixmap))
+                self.lbl_page.setText(f"Page {self._current_page + 1} / {self._doc_pages}")
+                self.btn_prev.setEnabled(self._current_page > 0)
+                self.btn_next.setEnabled(self._current_page < self._doc_pages - 1)
+            except Exception as exc:
+                self.preview_canvas.set_pixmap(None)
+                self.preview_canvas.set_status(f"Preview error:\n{exc}")
+
+        def _update_chapter_combo(self) -> None:
+            self.chapter_combo.blockSignals(True)
+            self.chapter_combo.clear()
+            for ch in self._toc_entries:
+                title = str(ch.get("title") or "").strip()
+                page = int(ch.get("page", 0)) + 1
+                self.chapter_combo.addItem(f"{title} (p.{page})")
+            self.chapter_combo.blockSignals(False)
+
+        def break_cycles(self) -> None:
+            self._preview_closed = True
+            if hasattr(self, "_debounce_timer"):
+                self._debounce_timer.stop()
+            if self._session is not None:
+                self._session.close()
+                self._session = None
+            if self._preview_work_dir is not None:
+                shutil.rmtree(self._preview_work_dir, ignore_errors=True)
+                self._preview_work_dir = None
+            super().break_cycles()
+
+        def closeEvent(self, event: Any) -> None:  # noqa: N802
+            self.break_cycles()
+            super().closeEvent(event)
+
+    return XTCPluginWidget
+
+
+def __getattr__(name: str) -> Any:
+    if name == "PluginWidget":
+        cls = build_plugin_widget_class()
+        globals()["PluginWidget"] = cls
+        return cls
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
