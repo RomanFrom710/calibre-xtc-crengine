@@ -1,0 +1,21 @@
+[project]
+name = "calibre-xtc-crengine"
+version = "0.1.0"
+description = "Calibre output format plugin for XTC/XTCH e-books rendered with crengine-ng WASM"
+readme = "README.md"
+license = {text = "GPL-3.0-or-later"}
+requires-python = ">=3.10"
+authors = [
+    {name = "Raman Chalei", email = "romanchaley@gmail.com"},
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W", "UP", "B"]
