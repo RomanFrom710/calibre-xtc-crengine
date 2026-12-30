@@ -303,6 +303,43 @@ async function main() {
   assert.ok(stats0.whiteRatio > 0.5, `Expected white background, got whiteRatio=${stats0.whiteRatio}`);
   assert.ok(stats0.darkCount > 1000, `Expected visible ink pixels, got darkCount=${stats0.darkCount}`);
 
+  // Regression check: page margins must be respected (no ink clipped to viewport edges).
+  function countMarginInk(buf, w, h, left, top, right, bottom) {
+    let n = 0;
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        if (x < left || x >= w - right || y < top || y >= h - bottom) {
+          if (buf[y * w + x] < 200) n++;
+        }
+      }
+    }
+    return n;
+  }
+  const marginInkDefault = countMarginInk(page0, 480, 800, 12, 12, 6, 12);
+  assert.equal(
+    marginInkDefault,
+    0,
+    `Expected 0 dark pixels in outer margins (left/top/bottom=12px, right=6px), got ${marginInkDefault}`
+  );
+  // PROP_FLOATING_PUNCTUATION lets 2px-tall hyphens hang slightly into the right margin.
+  const marginInkRightOptical = countMarginInk(page0, 480, 800, 0, 0, 12, 0);
+  assert.ok(
+    marginInkRightOptical < 120,
+    `Expected minimal hanging punctuation in right 12px margin, got ${marginInkRightOptical}`
+  );
+
+  renderer.setMargins(16, 16, 16, 44);
+  renderer.relayout();
+  const page0BottomMargin = copyFrame(renderer, 0);
+  const marginInkBottom = countMarginInk(page0BottomMargin, 480, 800, 12, 12, 6, 40);
+  assert.equal(
+    marginInkBottom,
+    0,
+    `Expected 0 dark pixels in outer margins (bottom=40px), got ${marginInkBottom}`
+  );
+  renderer.setMargins(16, 16, 16, 16);
+  renderer.relayout();
+
   // Verify font size affects page count
   renderer.setFontSize(20);
   const pagesSmall = renderer.relayout();

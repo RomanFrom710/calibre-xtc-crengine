@@ -464,7 +464,7 @@ public:
         if (!m_docLoaded) {
             return 0;
         }
-        m_view->Render(m_w, m_h, nullptr);
+        m_view->Render(0, 0, nullptr);
         m_layoutDirty = false;
         return m_view->getPageCount();
     }
