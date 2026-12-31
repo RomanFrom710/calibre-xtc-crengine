@@ -1,0 +1,60 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install Python test dependencies
+        run: python3 -m pip install pillow pytest ruff
+
+      - name: Lint and test
+        run: |
+          ruff check plugin tools tests build_plugin.py
+          python3 -m pytest -v
+
+      - name: Package plugin ZIP
+        run: python3 build_plugin.py
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          NOTES=$(cat <<'EOF'
+          ## Install
+
+          1. Download `calibre-xtc-crengine.zip` from Assets below.
+          2. In Calibre, open Preferences -> Plugins -> Load plugin from file.
+          3. Select the downloaded zip and restart Calibre.
+
+          Or install from the command line:
+
+          ```bash
+          calibre-customize -a calibre-xtc-crengine.zip
+          ```
+
+          Requires Calibre 6.0 or newer.
+          EOF
+          )
+          gh release create "${TAG}" calibre-xtc-crengine.zip \
+            --title "${TAG}" \
+            --notes "${NOTES}" \
+            --generate-notes
