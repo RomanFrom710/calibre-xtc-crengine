@@ -23,7 +23,7 @@ from .constants import (
     DEFAULT_FONT_GAMMA,
     DEFAULT_FONT_SIZE,
     DEFAULT_FONT_WEIGHT,
-    DEFAULT_FOOTNOTES,
+    DEFAULT_FOOTNOTE_MODE,
     DEFAULT_HEIGHT,
     DEFAULT_HYPHENATION,
     DEFAULT_INCLUDE_COVER,
@@ -47,6 +47,7 @@ from .constants import (
     DEFAULT_WIDTH,
     DEVICE_PRESETS,
     DITHER_MODES,
+    FOOTNOTE_MODES,
     HYPHENATION_MODES,
     ORIENTATIONS,
     OUTPUT_MODES,
@@ -160,9 +161,11 @@ class XTCOutputPlugin(OutputFormatPlugin):
             help=f"Hyphenation mode/dictionary: {', '.join(HYPHENATION_MODES)}.",
         ),
         OptionRecommendation(
-            name="xtc_footnotes",
-            recommended_value=DEFAULT_FOOTNOTES,
-            help="Render footnotes at the bottom of pages.",
+            name="xtc_footnote_mode",
+            recommended_value=DEFAULT_FOOTNOTE_MODE,
+            help=f"Footnote placement: {', '.join(FOOTNOTE_MODES)} "
+            "(bottom=at bottom of page, inline=in brackets in text, "
+            "after-paragraph=block after referencing paragraph, off=keep at end of book).",
         ),
         OptionRecommendation(
             name="xtc_embedded_styles",

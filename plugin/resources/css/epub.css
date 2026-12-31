@@ -244,6 +244,35 @@ table[align=right i] { float: right; }
     font-size: 80%;
 }
 
+/* Plugin-generated inline and block-after-paragraph footnotes */
+.xtc-fn-inline {
+    font-size: 88%;
+    font-style: italic;
+}
+
+.xtc-fn-mark {
+    vertical-align: super;
+    font-size: 75%;
+}
+
+.xtc-fn-block {
+    display: block;
+    font-size: 86%;
+    line-height: 1.15;
+    margin: 0.35em 0 0.55em 0.6em;
+    padding: 0.15em 0 0.15em 0.5em;
+    border-left: 2px solid #000;
+}
+
+.xtc-fn-block p {
+    margin: 0.15em 0;
+    text-indent: 0;
+}
+
+.xtc-fn-label {
+    font-weight: bold;
+}
+
 /* EPUB3 epub:type="pagebreak" may sometimes have the page number
  * as content: hide it. (Usually, its content is empty and the
  * page number is in a title= attribute.) */

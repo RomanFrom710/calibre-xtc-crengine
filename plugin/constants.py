@@ -78,6 +78,13 @@ DITHER_MODES: tuple[str, ...] = (
 )
 PROGRESS_POSITIONS: tuple[str, ...] = ("bottom", "top")
 COVER_FIT_MODES: tuple[str, ...] = ("contain", "cover")
+FOOTNOTE_MODES: tuple[str, ...] = ("bottom", "inline", "after-paragraph", "off")
+FOOTNOTE_MODE_LABELS: dict[str, str] = {
+    "bottom": "Bottom of page",
+    "inline": "Inline (in brackets)",
+    "after-paragraph": "Block after paragraph",
+    "off": "Off (end of book)",
+}
 
 # Debug/temporary options excluded when saving global defaults for all books.
 NON_GLOBAL_OPTIONS: frozenset[str] = frozenset(
@@ -106,6 +113,7 @@ DEFAULT_MARGIN_BOTTOM = 16
 DEFAULT_TEXT_ALIGN = "justify"
 DEFAULT_HYPHENATION = "auto"
 DEFAULT_FOOTNOTES = True
+DEFAULT_FOOTNOTE_MODE = "bottom"
 
 DEFAULT_DITHER_MODE = "floyd-steinberg"
 DEFAULT_DITHER_STRENGTH = 0.7
@@ -149,3 +157,23 @@ def resolve_device_dimensions(device: str, width: int, height: int) -> tuple[int
             f"Custom height {height} out of range [{MIN_DIMENSION}, {MAX_DIMENSION}]"
         )
     return width, height
+
+
+def normalize_footnote_mode(value: object) -> str:
+    """Normalize a footnote mode key, GUI label, or legacy boolean."""
+    if value is None:
+        return DEFAULT_FOOTNOTE_MODE
+    if isinstance(value, bool):
+        return "bottom" if value else "off"
+    text = str(value).strip().lower()
+    if text in FOOTNOTE_MODES:
+        return text
+    for key, label in FOOTNOTE_MODE_LABELS.items():
+        if text == label.lower():
+            return key
+    if text in ("true", "1", "yes"):
+        return "bottom"
+    if text in ("false", "0", "no"):
+        return "off"
+    return DEFAULT_FOOTNOTE_MODE
+

@@ -18,7 +18,7 @@ from .constants import (
     DEFAULT_FONT_GAMMA,
     DEFAULT_FONT_SIZE,
     DEFAULT_FONT_WEIGHT,
-    DEFAULT_FOOTNOTES,
+    DEFAULT_FOOTNOTE_MODE,
     DEFAULT_HEIGHT,
     DEFAULT_HYPHENATION,
     DEFAULT_INCLUDE_COVER,
@@ -40,10 +40,12 @@ from .constants import (
     DEFAULT_SHOW_PROGRESS_BAR,
     DEFAULT_TEXT_ALIGN,
     DEFAULT_WIDTH,
+    normalize_footnote_mode,
     resolve_device_dimensions,
 )
 from .epub_packager import package_oeb_to_epub
 from .font_manager import resolve_font_selection
+from .footnotes import build_footnote_warning
 from .image_pipeline import (
     ChapterSpan,
     PipelineOptions,
@@ -59,6 +61,17 @@ from .xtc_encoder import XTCEncoder
 def _opt(opts: Any, name: str, default: Any) -> Any:
     val = getattr(opts, name, default)
     return default if val is None else val
+
+
+def resolve_footnote_mode(opts: Any) -> str:
+    """Resolve footnote placement mode with backwards compatibility for xtc_footnotes."""
+    mode = getattr(opts, "xtc_footnote_mode", None)
+    if mode is not None:
+        return normalize_footnote_mode(mode)
+    legacy = getattr(opts, "xtc_footnotes", None)
+    if legacy is not None:
+        return normalize_footnote_mode(legacy)
+    return DEFAULT_FOOTNOTE_MODE
 
 
 def build_crengine_settings(
@@ -97,7 +110,7 @@ def build_crengine_settings(
         "lineHeight": int(_opt(opts, "xtc_line_height", DEFAULT_LINE_HEIGHT)),
         "textAlign": str(_opt(opts, "xtc_text_align", DEFAULT_TEXT_ALIGN)),
         "hyphenation": str(_opt(opts, "xtc_hyphenation", DEFAULT_HYPHENATION)),
-        "footnotes": bool(_opt(opts, "xtc_footnotes", DEFAULT_FOOTNOTES)),
+        "footnotes": resolve_footnote_mode(opts) == "bottom",
         "embeddedStyles": bool(_opt(opts, "xtc_embedded_styles", True)),
         "embeddedFonts": bool(_opt(opts, "xtc_embedded_fonts", True)),
     }
@@ -208,6 +221,7 @@ class XTCConverter:
         )
         progress(0.05, "Packaging EPUB for CREngine")
 
+        footnote_mode = resolve_footnote_mode(opts)
         work_dir = Path(tempfile.mkdtemp(prefix="calibre_xtc_"))
         try:
             packaged = package_oeb_to_epub(
@@ -218,12 +232,34 @@ class XTCConverter:
                 work_dir=work_dir,
                 clean_css_enabled=clean_css,
                 strip_cover_spine=include_cover,
+                footnote_mode=footnote_mode,
             )
 
             font_family = getattr(opts, "xtc_font_family", None)
             custom_font_path = getattr(opts, "xtc_custom_font_path", None)
             font_face, font_entries = resolve_font_selection(font_family, custom_font_path)
             cre_settings = build_crengine_settings(opts, orient, font_face, pipe_opts)
+
+            fn_stats = packaged.footnote_stats
+            if fn_stats.count > 0:
+                log.info(
+                    f"Detected {fn_stats.count} footnote(s) "
+                    f"(max {fn_stats.max_chars} chars, mode={footnote_mode})"
+                )
+                fn_warn = build_footnote_warning(
+                    fn_stats,
+                    mode=footnote_mode,
+                    render_width=cre_settings["width"],
+                    render_height=cre_settings["height"],
+                    font_size=cre_settings["fontSize"],
+                    line_height=cre_settings["lineHeight"],
+                    margin_left=cre_settings["margins"]["left"],
+                    margin_right=cre_settings["margins"]["right"],
+                    margin_top=cre_settings["margins"]["top"],
+                    margin_bottom=cre_settings["margins"]["bottom"],
+                )
+                if fn_warn:
+                    log.warning(fn_warn)
 
             progress(0.12, "Initializing CREngine WASM")
             with CrengineWasmSession(log=log) as session:

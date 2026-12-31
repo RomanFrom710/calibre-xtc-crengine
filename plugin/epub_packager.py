@@ -3,15 +3,19 @@
 from __future__ import annotations
 
 import os
+import posixpath
 import re
 import tempfile
 import zipfile
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from io import BytesIO
 from pathlib import Path
 from typing import Any
 
 from PIL import Image
+
+from .constants import DEFAULT_FOOTNOTE_MODE
+from .footnotes import FootnoteStats, transform_epub_footnotes
 
 # Regex rules for optional e-paper CSS sanitization.
 _PROBLEMATIC_CSS_PATTERNS: tuple[re.Pattern[str], ...] = (
@@ -32,6 +36,7 @@ _AT_RULES_WITH_BLOCKS: tuple[str, ...] = ("@keyframes", "@supports", "@media")
 _INLINE_STYLE_RE = re.compile(r"""style\s*=\s*(["'])(.*?)\1""", re.IGNORECASE | re.DOTALL)
 _DATA_URI_RE = re.compile(r"""(src\s*=\s*)(["'])data:[^"']+\2""", re.IGNORECASE)
 _COVER_HINT_RE = re.compile(r"titlepage|cover", re.IGNORECASE)
+_HTML_EXTS = (".xhtml", ".html", ".htm")
 
 
 @dataclass
@@ -44,6 +49,7 @@ class PackagedBook:
     publisher: str
     language: str
     cover_image: Image.Image | None
+    footnote_stats: FootnoteStats = field(default_factory=FootnoteStats)
 
 
 def _strip_at_blocks(css: str, at_rule: str) -> str:
@@ -98,67 +104,136 @@ def clean_xhtml(markup: str) -> str:
     return result
 
 
+def _strip_empty_note_spine_items(
+    opf_path: str,
+    opf_text: str,
+    empty_note_files: set[str],
+) -> str:
+    if not empty_note_files:
+        return opf_text
+    base_dir = posixpath.dirname(opf_path)
+    drop_ids: set[str] = set()
+    for m in re.finditer(r"""<item\b[^>]*>""", opf_text, re.IGNORECASE):
+        tag = m.group(0)
+        id_m = re.search(r"""\bid\s*=\s*["']([^"']+)["']""", tag, re.IGNORECASE)
+        href_m = re.search(r"""\bhref\s*=\s*["']([^"']+)["']""", tag, re.IGNORECASE)
+        if not id_m or not href_m:
+            continue
+        href = href_m.group(1).split("#", 1)[0]
+        resolved = posixpath.normpath(posixpath.join(base_dir, href) if base_dir else href)
+        if resolved.startswith("./"):
+            resolved = resolved[2:]
+        if resolved in empty_note_files:
+            drop_ids.add(id_m.group(1))
+    if not drop_ids:
+        return opf_text
+
+    def _drop_itemref(match: re.Match[str]) -> str:
+        return "" if match.group(1) in drop_ids else match.group(0)
+
+    return re.sub(
+        r"""<itemref\b[^>]*\bidref\s*=\s*["']([^"']+)["'][^>]*/?>\s*""",
+        _drop_itemref,
+        opf_text,
+        flags=re.IGNORECASE,
+    )
+
+
+def postprocess_epub_zip_with_stats(
+    src_epub: Path,
+    dst_epub: Path,
+    *,
+    clean_css_enabled: bool = False,
+    strip_cover_spine: bool = False,
+    footnote_mode: str = DEFAULT_FOOTNOTE_MODE,
+) -> tuple[Path, FootnoteStats]:
+    """Optionally transform footnotes, sanitize CSS/XHTML, and clean OPF spine."""
+    with zipfile.ZipFile(src_epub, "r") as zin:
+        entries = list(zin.infolist())
+        raw_map: dict[str, bytes] = {item.filename: zin.read(item.filename) for item in entries}
+
+    # Run footnote analysis/rewrite before CSS cleanup so XHTML structure is intact.
+    html_files = {k: v for k, v in raw_map.items() if k.lower().endswith(_HTML_EXTS)}
+    updated_html, fn_stats, empty_note_files = transform_epub_footnotes(
+        html_files, mode=footnote_mode
+    )
+    raw_map.update(updated_html)
+
+    opf_cover_ids: set[str] = set()
+    if strip_cover_spine:
+        for name, raw in raw_map.items():
+            if name.lower().endswith(".opf"):
+                opf_text = raw.decode("utf-8", errors="replace")
+                for m in re.finditer(
+                    r"""<item\b[^>]*id\s*=\s*["']([^"']+)["'][^>]*href\s*=\s*["']([^"']+)["'][^>]*>""",
+                    opf_text,
+                    re.IGNORECASE,
+                ):
+                    item_id, href = m.group(1), m.group(2)
+                    if _COVER_HINT_RE.search(item_id) or _COVER_HINT_RE.search(href):
+                        if href.lower().endswith(_HTML_EXTS):
+                            opf_cover_ids.add(item_id)
+
+    with zipfile.ZipFile(dst_epub, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+        # Write mimetype first and uncompressed per EPUB spec.
+        if "mimetype" in raw_map:
+            info = zipfile.ZipInfo("mimetype")
+            info.compress_type = zipfile.ZIP_STORED
+            zout.writestr(info, raw_map["mimetype"])
+
+        for item in entries:
+            if item.filename == "mimetype":
+                continue
+            raw = raw_map[item.filename]
+            lower = item.filename.lower()
+
+            if clean_css_enabled and lower.endswith(".css"):
+                text = raw.decode("utf-8", errors="replace")
+                raw = clean_css(text).encode("utf-8")
+            elif clean_css_enabled and lower.endswith(_HTML_EXTS):
+                text = raw.decode("utf-8", errors="replace")
+                raw = clean_xhtml(text).encode("utf-8")
+            elif lower.endswith(".opf") and (
+                (strip_cover_spine and opf_cover_ids) or empty_note_files
+            ):
+                text = raw.decode("utf-8", errors="replace")
+                if strip_cover_spine and opf_cover_ids:
+                    # Only drop the very first spine itemref when it points to a titlepage/cover.
+                    spine_match = re.search(
+                        r"""(<spine\b[^>]*>\s*)(<itemref\b[^>]*idref\s*=\s*["']([^"']+)["'][^>]*/?>)""",
+                        text,
+                        re.IGNORECASE,
+                    )
+                    if spine_match and spine_match.group(3) in opf_cover_ids:
+                        start, end = spine_match.span(2)
+                        text = text[:start] + text[end:]
+                if empty_note_files:
+                    text = _strip_empty_note_spine_items(item.filename, text, empty_note_files)
+                raw = text.encode("utf-8")
+
+            info = zipfile.ZipInfo(item.filename, date_time=item.date_time)
+            info.compress_type = zipfile.ZIP_DEFLATED
+            zout.writestr(info, raw)
+    return dst_epub, fn_stats
+
+
 def postprocess_epub_zip(
     src_epub: Path,
     dst_epub: Path,
     *,
     clean_css_enabled: bool = False,
     strip_cover_spine: bool = False,
+    footnote_mode: str = DEFAULT_FOOTNOTE_MODE,
 ) -> Path:
-    """Optionally sanitize CSS/XHTML and strip redundant cover page from spine."""
-    with zipfile.ZipFile(src_epub, "r") as zin, zipfile.ZipFile(
-        dst_epub, "w", compression=zipfile.ZIP_DEFLATED
-    ) as zout:
-        # Write mimetype first and uncompressed per EPUB spec.
-        if "mimetype" in zin.namelist():
-            info = zipfile.ZipInfo("mimetype")
-            info.compress_type = zipfile.ZIP_STORED
-            zout.writestr(info, zin.read("mimetype"))
-
-        opf_cover_ids: set[str] = set()
-        if strip_cover_spine:
-            for item in zin.infolist():
-                if item.filename.lower().endswith(".opf"):
-                    opf_text = zin.read(item.filename).decode("utf-8", errors="replace")
-                    for m in re.finditer(
-                        r"""<item\b[^>]*id\s*=\s*["']([^"']+)["'][^>]*href\s*=\s*["']([^"']+)["'][^>]*>""",
-                        opf_text,
-                        re.IGNORECASE,
-                    ):
-                        item_id, href = m.group(1), m.group(2)
-                        if _COVER_HINT_RE.search(item_id) or _COVER_HINT_RE.search(href):
-                            if href.lower().endswith((".xhtml", ".html", ".htm")):
-                                opf_cover_ids.add(item_id)
-
-        for item in zin.infolist():
-            if item.filename == "mimetype":
-                continue
-            raw = zin.read(item.filename)
-            lower = item.filename.lower()
-
-            if clean_css_enabled and lower.endswith(".css"):
-                text = raw.decode("utf-8", errors="replace")
-                raw = clean_css(text).encode("utf-8")
-            elif clean_css_enabled and lower.endswith((".xhtml", ".html", ".htm")):
-                text = raw.decode("utf-8", errors="replace")
-                raw = clean_xhtml(text).encode("utf-8")
-            elif strip_cover_spine and opf_cover_ids and lower.endswith(".opf"):
-                text = raw.decode("utf-8", errors="replace")
-                # Only drop the very first spine itemref when it points to a titlepage/cover.
-                spine_match = re.search(
-                    r"""(<spine\b[^>]*>\s*)(<itemref\b[^>]*idref\s*=\s*["']([^"']+)["'][^>]*/?>)""",
-                    text,
-                    re.IGNORECASE,
-                )
-                if spine_match and spine_match.group(3) in opf_cover_ids:
-                    start, end = spine_match.span(2)
-                    text = text[:start] + text[end:]
-                    raw = text.encode("utf-8")
-
-            info = zipfile.ZipInfo(item.filename, date_time=item.date_time)
-            info.compress_type = zipfile.ZIP_DEFLATED
-            zout.writestr(info, raw)
-    return dst_epub
+    """Optionally sanitize CSS/XHTML, rewrite footnotes, and clean OPF spine."""
+    path, _ = postprocess_epub_zip_with_stats(
+        src_epub,
+        dst_epub,
+        clean_css_enabled=clean_css_enabled,
+        strip_cover_spine=strip_cover_spine,
+        footnote_mode=footnote_mode,
+    )
+    return path
 
 
 def extract_oeb_metadata(oeb_book: Any) -> tuple[str, str, str, str]:
@@ -253,6 +328,7 @@ def package_oeb_to_epub(
     *,
     clean_css_enabled: bool = False,
     strip_cover_spine: bool = True,
+    footnote_mode: str = DEFAULT_FOOTNOTE_MODE,
 ) -> PackagedBook:
     """Serialize a Calibre OEBBook into a temporary EPUB for crengine-ng WASM."""
     from calibre.customize.ui import plugin_for_output_format
@@ -297,21 +373,19 @@ def package_oeb_to_epub(
 
     epub_plugin.convert(oeb_book, str(raw_epub), input_plugin, epub_opts, log)
 
-    final_epub = raw_epub
-    if clean_css_enabled or (strip_cover_spine and cover_img is not None):
-        processed_epub = work_dir / "book.epub"
-        postprocess_epub_zip(
-            raw_epub,
-            processed_epub,
-            clean_css_enabled=clean_css_enabled,
-            strip_cover_spine=strip_cover_spine and cover_img is not None,
-        )
-        if os.path.exists(raw_epub):
-            try:
-                raw_epub.unlink()
-            except OSError:
-                pass
-        final_epub = processed_epub
+    processed_epub = work_dir / "book.epub"
+    final_epub, fn_stats = postprocess_epub_zip_with_stats(
+        raw_epub,
+        processed_epub,
+        clean_css_enabled=clean_css_enabled,
+        strip_cover_spine=strip_cover_spine and cover_img is not None,
+        footnote_mode=footnote_mode,
+    )
+    if os.path.exists(raw_epub):
+        try:
+            raw_epub.unlink()
+        except OSError:
+            pass
 
     return PackagedBook(
         epub_path=final_epub,
@@ -320,4 +394,5 @@ def package_oeb_to_epub(
         publisher=publisher,
         language=language,
         cover_image=cover_img,
+        footnote_stats=fn_stats,
     )

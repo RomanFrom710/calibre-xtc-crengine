@@ -10,6 +10,7 @@ Layout (inside QSplitter):
 from __future__ import annotations
 
 import shutil
+import tempfile
 import zipfile
 from io import BytesIO
 from pathlib import Path
@@ -19,17 +20,27 @@ from PIL import Image
 
 from .constants import (
     COVER_FIT_MODES,
+    DEFAULT_FOOTNOTE_MODE,
     DEVICE_PRESETS,
     DITHER_MODES,
+    FOOTNOTE_MODE_LABELS,
     HYPHENATION_MODES,
     ORIENTATIONS,
     OUTPUT_MODES,
     PLUGIN_COMMIT_NAME,
     PROGRESS_POSITIONS,
     TEXT_ALIGNMENTS,
+    normalize_footnote_mode,
     resolve_device_dimensions,
 )
+from .epub_packager import postprocess_epub_zip_with_stats
 from .font_manager import list_system_font_families, resolve_font_selection
+from .footnotes import (
+    FootnoteStats,
+    analyze_epub_footnotes,
+    analyze_fb2_footnotes,
+    build_footnote_warning,
+)
 from .global_settings import (
     clear_all_books_xtc_overrides,
     clear_book_xtc_overrides,
@@ -69,7 +80,7 @@ ALL_XTC_OPTIONS: tuple[str, ...] = (
     "xtc_margin_bottom",
     "xtc_text_align",
     "xtc_hyphenation",
-    "xtc_footnotes",
+    "xtc_footnote_mode",
     "xtc_embedded_styles",
     "xtc_embedded_fonts",
     "xtc_dither_mode",
@@ -302,6 +313,11 @@ def build_plugin_widget_class() -> type:
             self._current_page = 0
             self._cover_image: Image.Image | None = None
             self._preview_closed = False
+            self._footnote_stats_cache: dict[str, FootnoteStats] = {}
+            self._processed_preview_cache: dict[tuple[str, str, bool], Path] = {}
+            self._book_footnote_stats_loaded = False
+            self._book_footnote_stats: FootnoteStats | None = None
+            self._active_preview_stats: FootnoteStats | None = None
 
             Widget.__init__(self, parent, list(ALL_XTC_OPTIONS))
             self.initialize_options(get_option, get_help, db, book_id)
@@ -310,10 +326,16 @@ def build_plugin_widget_class() -> type:
             if self.db is not None and self.book_id is not None and get_prefer_global_settings():
                 global_vals = load_global_xtc_defaults()
                 if global_vals:
-                    self.apply_recommendations(global_vals)
+                    migrated = dict(global_vals)
+                    if "xtc_footnote_mode" not in migrated and "xtc_footnotes" in migrated:
+                        migrated["xtc_footnote_mode"] = normalize_footnote_mode(
+                            migrated["xtc_footnotes"]
+                        )
+                    self.apply_recommendations(migrated)
 
             self._sync_custom_dims_enabled()
             self._init_preview_timer()
+            self._update_footnote_warning()
             QTimer.singleShot(150, self._refresh_preview)
 
         def setupUi(self, widget: Any) -> None:  # noqa: N802
@@ -431,8 +453,21 @@ def build_plugin_widget_class() -> type:
             self.opt_xtc_hyphenation.addItems(list(HYPHENATION_MODES))
             layout_form.addRow("Hyphenation:", self.opt_xtc_hyphenation)
 
-            self.opt_xtc_footnotes = QCheckBox("Render footnotes at bottom of page")
-            layout_form.addRow(self.opt_xtc_footnotes)
+            self.opt_xtc_footnote_mode = QComboBox()
+            for mode_key, mode_label in FOOTNOTE_MODE_LABELS.items():
+                self.opt_xtc_footnote_mode.addItem(mode_label, mode_key)
+            layout_form.addRow("Footnotes:", self.opt_xtc_footnote_mode)
+
+            self.lbl_footnote_warning = QLabel()
+            self.lbl_footnote_warning.setWordWrap(True)
+            self.lbl_footnote_warning.setVisible(False)
+            self.lbl_footnote_warning.setStyleSheet(
+                "QLabel { background-color: #fff3cd; color: #7a4600; "
+                "border: 1px solid #e0b958; border-radius: 3px; "
+                "padding: 5px 7px; font-size: 11px; }"
+            )
+            layout_form.addRow(self.lbl_footnote_warning)
+
             self.opt_xtc_embedded_styles = QCheckBox("Use publisher CSS styles")
             layout_form.addRow(self.opt_xtc_embedded_styles)
             self.opt_xtc_embedded_fonts = QCheckBox("Use embedded EPUB fonts")
@@ -595,6 +630,20 @@ def build_plugin_widget_class() -> type:
             splitter.setStretchFactor(1, 1)
             splitter.setSizes([430, 520])
 
+        def set_value_handler(self, g: Any, val: Any) -> bool:
+            if g is self.opt_xtc_footnote_mode:
+                mode = normalize_footnote_mode(val)
+                idx = g.findData(mode)
+                if idx >= 0:
+                    g.setCurrentIndex(idx)
+                return True
+            return False
+
+        def get_value_handler(self, g: Any) -> Any:
+            if g is self.opt_xtc_footnote_mode:
+                return str(g.currentData() or DEFAULT_FOOTNOTE_MODE)
+            return "this is a dummy return value, xcswx1avcx4x"
+
         def _init_preview_timer(self) -> None:
             self._debounce_timer = QTimer(self)
             self._debounce_timer.setSingleShot(True)
@@ -604,7 +653,119 @@ def build_plugin_widget_class() -> type:
 
         def _schedule_preview(self) -> None:
             if not self._preview_closed:
+                self._update_footnote_warning()
                 self._debounce_timer.start()
+
+        def _get_book_footnote_stats(self) -> FootnoteStats | None:
+            if self._book_footnote_stats_loaded:
+                return self._book_footnote_stats
+            self._book_footnote_stats_loaded = True
+            if self.db is None or self.book_id is None:
+                return None
+            try:
+                epub_path = self.db.new_api.format_abspath(self.book_id, "EPUB")
+                if epub_path and Path(epub_path).is_file():
+                    self._book_footnote_stats = analyze_epub_footnotes(Path(epub_path))
+                    return self._book_footnote_stats
+            except Exception:
+                pass
+            try:
+                fb2_path = self.db.new_api.format_abspath(self.book_id, "FB2")
+                if fb2_path and Path(fb2_path).is_file():
+                    self._book_footnote_stats = analyze_fb2_footnotes(Path(fb2_path))
+                    return self._book_footnote_stats
+            except Exception:
+                pass
+            return None
+
+        def _prepare_preview_epub(
+            self,
+            source_key: str,
+            raw_epub: Path,
+            footnote_mode: str,
+            clean_css: bool,
+        ) -> tuple[Path, FootnoteStats]:
+            cache_key = (source_key, footnote_mode, clean_css)
+            cached_path = self._processed_preview_cache.get(cache_key)
+            if cached_path is not None and cached_path.is_file():
+                return cached_path, self._footnote_stats_cache.get(source_key, FootnoteStats())
+
+            if self._preview_work_dir is None:
+                self._preview_work_dir = Path(tempfile.mkdtemp(prefix="xtc_preview_"))
+            safe_tag = source_key.replace(":", "_").replace("|", "_")
+            out_name = f"{safe_tag}_{footnote_mode}_{int(clean_css)}.epub"
+            out_path = self._preview_work_dir / out_name
+            _, stats = postprocess_epub_zip_with_stats(
+                raw_epub,
+                out_path,
+                clean_css_enabled=clean_css,
+                strip_cover_spine=False,
+                footnote_mode=footnote_mode,
+            )
+            self._processed_preview_cache[cache_key] = out_path
+            self._footnote_stats_cache[source_key] = stats
+            return out_path, stats
+
+        def _update_footnote_warning(
+            self,
+            recs: dict[str, Any] | None = None,
+            active_stats: FootnoteStats | None = None,
+        ) -> None:
+            try:
+                if recs is None:
+                    recs = self.create_recommendations()
+                book_stats = self._get_book_footnote_stats()
+                stats = active_stats
+                if book_stats is not None and book_stats.count > 0:
+                    stats = book_stats
+                if stats is None:
+                    stats = self._active_preview_stats
+                if stats is None or stats.count <= 0:
+                    self.lbl_footnote_warning.clear()
+                    self.lbl_footnote_warning.setVisible(False)
+                    return
+
+                device = str(recs["xtc_device"])
+                width, height = resolve_device_dimensions(
+                    device, int(recs["xtc_width"]), int(recs["xtc_height"])
+                )
+                orient = OrientationConfig.from_dimensions(
+                    width, height, str(recs["xtc_orientation"])
+                )
+                m_left = int(recs["xtc_margin_left"])
+                m_top = int(recs["xtc_margin_top"])
+                m_right = int(recs["xtc_margin_right"])
+                m_bottom = int(recs["xtc_margin_bottom"])
+                if (
+                    bool(recs["xtc_show_page_number"])
+                    or bool(recs["xtc_show_chapter_progress"])
+                    or bool(recs["xtc_show_progress_bar"])
+                ):
+                    if str(recs["xtc_progress_position"]) == "top":
+                        m_top += int(recs["xtc_progress_height"])
+                    else:
+                        m_bottom += int(recs["xtc_progress_height"])
+
+                msg = build_footnote_warning(
+                    stats,
+                    mode=str(recs["xtc_footnote_mode"]),
+                    render_width=orient.render_width,
+                    render_height=orient.render_height,
+                    font_size=int(recs["xtc_font_size"]),
+                    line_height=int(recs["xtc_line_height"]),
+                    margin_left=m_left,
+                    margin_right=m_right,
+                    margin_top=m_top,
+                    margin_bottom=m_bottom,
+                )
+                if msg:
+                    self.lbl_footnote_warning.setText(msg)
+                    self.lbl_footnote_warning.setVisible(True)
+                else:
+                    self.lbl_footnote_warning.clear()
+                    self.lbl_footnote_warning.setVisible(False)
+            except Exception:
+                self.lbl_footnote_warning.setVisible(False)
 
         def _sync_custom_dims_enabled(self) -> None:
             is_custom = self.opt_xtc_device.currentText() == "custom"
@@ -800,6 +961,15 @@ def build_plugin_widget_class() -> type:
                     else:
                         m_bottom += pipe_opts.progress_height
 
+                footnote_mode = normalize_footnote_mode(recs.get("xtc_footnote_mode"))
+                clean_css = bool(recs["xtc_clean_epub_css"])
+                effective_epub, fn_stats = self._prepare_preview_epub(
+                    source_key, epub_path, footnote_mode, clean_css
+                )
+                self._active_preview_stats = fn_stats
+                self._update_footnote_warning(recs=recs, active_stats=fn_stats)
+                effective_source_key = f"{source_key}|fn={footnote_mode}|css={int(clean_css)}"
+
                 cre_settings = {
                     "width": orient.render_width,
                     "height": orient.render_height,
@@ -818,13 +988,13 @@ def build_plugin_widget_class() -> type:
                     "lineHeight": int(recs["xtc_line_height"]),
                     "textAlign": str(recs["xtc_text_align"]),
                     "hyphenation": str(recs["xtc_hyphenation"]),
-                    "footnotes": bool(recs["xtc_footnotes"]),
+                    "footnotes": footnote_mode == "bottom",
                     "embeddedStyles": bool(recs["xtc_embedded_styles"]),
                     "embeddedFonts": bool(recs["xtc_embedded_fonts"]),
                 }
 
                 layout_key = (
-                    source_key,
+                    effective_source_key,
                     font_key,
                     orient.render_width,
                     orient.render_height,
@@ -843,9 +1013,9 @@ def build_plugin_widget_class() -> type:
                     cre_settings["embeddedFonts"],
                 )
 
-                if source_key != self._loaded_source_key:
-                    res = self._session.load_epub(epub_path, settings=cre_settings)
-                    self._loaded_source_key = source_key
+                if effective_source_key != self._loaded_source_key:
+                    res = self._session.load_epub(effective_epub, settings=cre_settings)
+                    self._loaded_source_key = effective_source_key
                     self._last_layout_key = layout_key
                     self._cached_gray_key = None
                     self._doc_pages = int(res.get("pageCount", 0))
