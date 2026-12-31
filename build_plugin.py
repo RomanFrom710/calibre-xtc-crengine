@@ -14,12 +14,20 @@ DEFAULT_OUTPUT = REPO_ROOT / "calibre-xtc-crengine.zip"
 REQUIRED_FILES = (
     "plugin-import-name-xtc_crengine_output.txt",
     "__init__.py",
+    "output_plugin.py",
     "resources/bridge.html",
     "resources/bridge.js",
     "resources/wasm/crengine.js",
     "resources/wasm/crengine.wasm",
     "resources/css/epub.css",
 )
+
+ZIP_INIT_CONTENT = '''"""Calibre plugin entry point for calibre-xtc-crengine."""
+
+from .output_plugin import XTCOutputPlugin
+
+__all__ = ["XTCOutputPlugin"]
+'''
 
 
 def build_plugin(output_path: Path = DEFAULT_OUTPUT) -> Path:
@@ -35,6 +43,8 @@ def build_plugin(output_path: Path = DEFAULT_OUTPUT) -> Path:
 
     file_count = 0
     with zipfile.ZipFile(output_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+        zf.writestr("__init__.py", ZIP_INIT_CONTENT)
+        file_count += 1
         for path in sorted(PLUGIN_DIR.rglob("*")):
             if not path.is_file():
                 continue
@@ -43,6 +53,8 @@ def build_plugin(output_path: Path = DEFAULT_OUTPUT) -> Path:
             if path.suffix in (".pyc", ".pyo") or path.name == ".DS_Store":
                 continue
             arcname = path.relative_to(PLUGIN_DIR).as_posix()
+            if arcname == "__init__.py":
+                continue
             zf.write(path, arcname)
             file_count += 1
 
