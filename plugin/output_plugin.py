@@ -293,12 +293,11 @@ class XTCOutputPlugin(OutputFormatPlugin):
         # Must import QtWebEngine and configure headless QPA before QApplication is created.
         try:
             from calibre.gui2 import must_use_qt
-            from calibre.utils.webengine import setup_default_profile, setup_fake_protocol
+            from calibre.utils.webengine import setup_fake_protocol
             from qt.webengine import QWebEnginePage  # noqa: F401
 
             setup_fake_protocol()
             must_use_qt(headless=True)
-            setup_default_profile()
         except Exception as exc:
             log.warning(f"WebEngine headless pre-initialization note: {exc}")
 

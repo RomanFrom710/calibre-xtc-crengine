@@ -168,5 +168,11 @@ def materialize_resource(rel_path: str, zip_path: str | Path | None = None) -> P
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp_dest = dest.with_suffix(dest.suffix + f".{os.getpid()}.tmp")
     tmp_dest.write_bytes(data)
-    os.replace(tmp_dest, dest)
+    try:
+        os.replace(tmp_dest, dest)
+    except OSError:
+        if dest.is_file() and dest.stat().st_size > 0:
+            tmp_dest.unlink(missing_ok=True)
+            return dest
+        raise
     return dest

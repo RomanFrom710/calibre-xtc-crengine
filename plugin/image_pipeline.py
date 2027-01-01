@@ -6,9 +6,11 @@ Unifies conversion and live preview rendering:
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
+from functools import lru_cache
 
-from PIL import Image, ImageDraw, ImageFont, ImageOps
+from PIL import Image, ImageChops, ImageDraw, ImageFont, ImageOps
 
 from .orientation import OrientationConfig
 
@@ -30,6 +32,21 @@ _FONT_CANDIDATES: tuple[str, ...] = (
 
 # 2-bit XTH grayscale levels matching the physical Xteink display LUT.
 _LEVELS_2BIT: tuple[int, int, int, int] = (0, 85, 170, 255)
+_THRESHOLD_1BIT_LUT: list[int] = [255 if v >= 128 else 0 for v in range(256)]
+_THRESHOLD_2BIT_LUT: list[int] = [
+    255 if v >= 192 else 170 if v >= 128 else 85 if v >= 64 else 0
+    for v in range(256)
+]
+
+
+def _build_2bit_palette() -> Image.Image:
+    pal = Image.new("P", (1, 1))
+    entries = [0, 0, 0, 85, 85, 85, 170, 170, 170, 255, 255, 255] * 64
+    pal.putpalette(entries[:768])
+    return pal
+
+
+_PALETTE_2BIT: Image.Image = _build_2bit_palette()
 
 
 @dataclass(frozen=True)
@@ -64,10 +81,12 @@ class PipelineOptions:
     margin_right: int = 16
 
 
+@lru_cache(maxsize=16)
 def _load_status_font(size_px: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+    clamped = max(8, int(size_px))
     for candidate in _FONT_CANDIDATES:
         try:
-            return ImageFont.truetype(candidate, max(8, size_px))
+            return ImageFont.truetype(candidate, clamped)
         except OSError:
             continue
     return ImageFont.load_default()
@@ -92,22 +111,59 @@ def _quantize_val(val: float, bits: int) -> int:
     return 0
 
 
+def _tile_4x4(tile: Image.Image, width: int, height: int) -> Image.Image:
+    """Tile a 4x4 'L' image to (width, height) using geometric doubling."""
+    cur_w, cur_h = tile.size
+    canvas = tile
+    while cur_w < width or cur_h < height:
+        next_w = min(width, cur_w * 2)
+        next_h = min(height, cur_h * 2)
+        grown = Image.new("L", (next_w, next_h))
+        grown.paste(canvas, (0, 0))
+        if cur_w < next_w:
+            grown.paste(canvas, (cur_w, 0))
+        if cur_h < next_h:
+            grown.paste(canvas, (0, cur_h))
+        if cur_w < next_w and cur_h < next_h:
+            grown.paste(canvas, (cur_w, cur_h))
+        canvas = grown
+        cur_w, cur_h = next_w, next_h
+    return canvas
+
+
+@lru_cache(maxsize=8)
+def _bayer_tiles(
+    width: int, height: int, bits: int, strength_key: int
+) -> tuple[Image.Image, Image.Image]:
+    """Build cached positive and negative integer offset images matching float Bayer math."""
+    factor = strength_key / 1000.0
+    spread = (255.0 if bits == 1 else 85.0) * factor
+    pos_bytes = bytearray(16)
+    neg_bytes = bytearray(16)
+    idx = 0
+    for row in _BAYER_4X4:
+        for b in row:
+            delta = ((b - 128.0) / 256.0) * spread
+            if delta > 0.0:
+                pos_bytes[idx] = max(0, min(255, int(math.floor(delta))))
+            elif delta < 0.0:
+                neg_bytes[idx] = max(0, min(255, int(math.ceil(-delta))))
+            idx += 1
+    pos_tile = Image.frombytes("L", (4, 4), bytes(pos_bytes))
+    neg_tile = Image.frombytes("L", (4, 4), bytes(neg_bytes))
+    return _tile_4x4(pos_tile, width, height), _tile_4x4(neg_tile, width, height)
+
+
 def _apply_ordered_dither(img: Image.Image, bits: int, strength: float) -> Image.Image:
-    width, height = img.size
     gray = img if img.mode == "L" else img.convert("L")
-    src = memoryview(gray.tobytes())
-    out = bytearray(width * height)
-    spread = (255.0 if bits == 1 else 85.0) * max(0.0, min(1.0, strength))
+    factor = max(0.0, min(1.0, strength))
+    if factor <= 0.0:
+        return apply_threshold(gray, bits)
 
-    for y in range(height):
-        row_bayer = _BAYER_4X4[y & 3]
-        row_off = y * width
-        for x in range(width):
-            bayer_norm = (row_bayer[x & 3] - 128.0) / 256.0
-            adjusted = src[row_off + x] + bayer_norm * spread
-            out[row_off + x] = _quantize_val(adjusted, bits)
-
-    return Image.frombytes("L", (width, height), bytes(out))
+    strength_key = int(round(factor * 1000.0))
+    pos_img, neg_img = _bayer_tiles(gray.width, gray.height, bits, strength_key)
+    adjusted = ImageChops.subtract(ImageChops.add(gray, pos_img), neg_img)
+    return adjusted.point(_THRESHOLD_1BIT_LUT if bits == 1 else _THRESHOLD_2BIT_LUT)
 
 
 def _apply_error_diffusion(
@@ -119,9 +175,15 @@ def _apply_error_diffusion(
     """Apply Floyd-Steinberg or Atkinson error diffusion to an 'L' image."""
     gray = img if img.mode == "L" else img.convert("L")
     width, height = gray.size
-    # Fast path for pure 1-bit Floyd-Steinberg at full strength via Pillow C code.
-    if bits == 1 and kernel == "floyd-steinberg" and strength >= 0.99:
-        return gray.convert("1", dither=Image.Dither.FLOYDSTEINBERG).convert("L")
+    # Fast paths for full-strength Floyd-Steinberg via Pillow C code.
+    if kernel == "floyd-steinberg" and strength >= 0.99:
+        if bits == 1:
+            return gray.convert("1", dither=Image.Dither.FLOYDSTEINBERG).convert("L")
+        return (
+            gray.convert("RGB")
+            .quantize(palette=_PALETTE_2BIT, dither=Image.Dither.FLOYDSTEINBERG)
+            .convert("L")
+        )
 
     buf = [float(v) for v in gray.tobytes()]
     factor = max(0.0, min(1.0, strength))
@@ -181,14 +243,7 @@ def _apply_error_diffusion(
 def apply_threshold(img: Image.Image, bits: int) -> Image.Image:
     """Quantize grayscale image without dithering."""
     gray = img if img.mode == "L" else img.convert("L")
-    if bits == 1:
-        lut = [255 if v >= 128 else 0 for v in range(256)]
-    else:
-        lut = [
-            255 if v >= 192 else 170 if v >= 128 else 85 if v >= 64 else 0
-            for v in range(256)
-        ]
-    return gray.point(lut)
+    return gray.point(_THRESHOLD_1BIT_LUT if bits == 1 else _THRESHOLD_2BIT_LUT)
 
 
 def apply_dithering(
@@ -216,6 +271,7 @@ def any_status_enabled(opts: PipelineOptions) -> bool:
     )
 
 
+@lru_cache(maxsize=16)
 def _measure_status_text_ink(
     font: ImageFont.FreeTypeFont | ImageFont.ImageFont,
 ) -> tuple[int, int]:
@@ -271,38 +327,19 @@ def effective_page_margins(
     return margin_left, margin_top, margin_right, margin_bottom
 
 
-def draw_status_bar(
-    gray_img: Image.Image,
+def _draw_status_bar_into(
+    canvas: Image.Image,
+    area_top: int,
+    area_bottom: int,
     page_index: int,
     total_pages: int,
     chapters: list[ChapterSpan],
     opts: PipelineOptions,
-    font: ImageFont.FreeTypeFont | ImageFont.ImageFont | None = None,
-) -> Image.Image:
-    """Draw status/progress bar in black-on-white before optional dark-mode inversion.
-
-    Drawing on the light canvas first guarantees uniform inversion when dark mode
-    is enabled (no bright halo or mismatched bar background).
-    """
-    if not any_status_enabled(opts) or total_pages <= 0:
-        return gray_img
-
-    status_font = font if font is not None else _load_status_font(opts.progress_font_size)
-    bar_area_h = compute_status_bar_height(opts, font=status_font)
-    if bar_area_h <= 0:
-        return gray_img
-
-    result = gray_img.copy()
-    width, height = result.size
-    draw = ImageDraw.Draw(result)
-
-    if opts.progress_position == "top":
-        area_top = 0
-        area_bottom = min(height, bar_area_h)
-    else:
-        area_top = max(0, height - bar_area_h)
-        area_bottom = height
-
+    status_font: ImageFont.FreeTypeFont | ImageFont.ImageFont,
+) -> None:
+    """Render status/progress elements onto ``canvas`` within ``[area_top, area_bottom)``."""
+    width = canvas.width
+    draw = ImageDraw.Draw(canvas)
     eff_h = max(1, area_bottom - area_top)
 
     # Clear reserved strip cleanly to white before drawing crisp black elements.
@@ -401,6 +438,40 @@ def draw_status_bar(
         )
         draw.text((desired_left - bx0, text_ink_top - by0), label, fill=0, font=status_font)
 
+
+def draw_status_bar(
+    gray_img: Image.Image,
+    page_index: int,
+    total_pages: int,
+    chapters: list[ChapterSpan],
+    opts: PipelineOptions,
+    font: ImageFont.FreeTypeFont | ImageFont.ImageFont | None = None,
+) -> Image.Image:
+    """Draw status/progress bar in black-on-white before optional dark-mode inversion.
+
+    Drawing on the light canvas first guarantees uniform inversion when dark mode
+    is enabled (no bright halo or mismatched bar background).
+    """
+    if not any_status_enabled(opts) or total_pages <= 0:
+        return gray_img
+
+    status_font = font if font is not None else _load_status_font(opts.progress_font_size)
+    bar_area_h = compute_status_bar_height(opts, font=status_font)
+    if bar_area_h <= 0:
+        return gray_img
+
+    result = gray_img.copy()
+    height = result.height
+    if opts.progress_position == "top":
+        area_top = 0
+        area_bottom = min(height, bar_area_h)
+    else:
+        area_top = max(0, height - bar_area_h)
+        area_bottom = height
+
+    _draw_status_bar_into(
+        result, area_top, area_bottom, page_index, total_pages, chapters, opts, status_font
+    )
     return result
 
 
@@ -461,20 +532,48 @@ def process_page_image(
     orient: OrientationConfig,
     opts: PipelineOptions,
     status_font: ImageFont.FreeTypeFont | ImageFont.ImageFont | None = None,
+    *,
+    pre_dithered: bool = False,
 ) -> Image.Image:
-    """Process a single 8-bit grayscale CREngine page into final hardware orientation.
+    """Process a CREngine page into final hardware orientation.
 
-    Order:
+    When ``pre_dithered=False``, runs the full pipeline:
         1. Status/progress bar (light canvas)
         2. Dark mode inversion (inverts text + status bar uniformly)
         3. Dithering / quantization (1-bit or 2-bit levels in mode 'L')
         4. Orientation rotation to physical panel dimensions
+
+    When ``pre_dithered=True``, ``gray_img`` is already inverted (if dark mode)
+    and quantized/dithered in V8, so only the status strip is rendered,
+    inverted if needed, thresholded, pasted, and rotated.
     """
     img = gray_img if gray_img.mode == "L" else gray_img.convert("L")
+    bits = 2 if opts.mode == "xtch" else 1
+    if pre_dithered:
+        if any_status_enabled(opts) and total_pages > 0:
+            sf = (
+                status_font
+                if status_font is not None
+                else _load_status_font(opts.progress_font_size)
+            )
+            bar_area_h = compute_status_bar_height(opts, font=sf)
+            if bar_area_h > 0:
+                strip_h = min(img.height, bar_area_h)
+                strip = Image.new("L", (img.width, strip_h), 255)
+                _draw_status_bar_into(
+                    strip, 0, strip_h, page_index, total_pages, chapters, opts, sf
+                )
+                if opts.dark_mode:
+                    strip = ImageOps.invert(strip)
+                strip = apply_threshold(strip, bits)
+                paste_y = 0 if opts.progress_position == "top" else max(0, img.height - strip_h)
+                img = img.copy()
+                img.paste(strip, (0, paste_y))
+        return orient.apply_to_image(img)
+
     img = draw_status_bar(img, page_index, total_pages, chapters, opts, font=status_font)
     if opts.dark_mode:
         img = ImageOps.invert(img)
-    bits = 2 if opts.mode == "xtch" else 1
     img = apply_dithering(
         img, bits=bits, dither_mode=opts.dither_mode, strength=opts.dither_strength
     )

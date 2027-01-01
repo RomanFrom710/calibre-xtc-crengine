@@ -1193,9 +1193,23 @@ def build_plugin_widget_class() -> type:
                 self._current_page = max(0, min(self._doc_pages - 1, self._current_page))
                 self._chapters = build_chapter_spans(self._toc_entries, self._doc_pages)
 
-                gray_key = (layout_key, self._current_page)
+                bits = 2 if pipe_opts.mode == "xtch" else 1
+                gray_key = (
+                    layout_key,
+                    self._current_page,
+                    bits,
+                    pipe_opts.dither_mode,
+                    round(pipe_opts.dither_strength, 4),
+                    pipe_opts.dark_mode,
+                )
                 if gray_key != self._cached_gray_key or self._cached_gray_img is None:
-                    self._cached_gray_img = self._session.render_page_gray8(self._current_page)
+                    self._cached_gray_img = self._session.render_page_processed(
+                        self._current_page,
+                        bits=bits,
+                        dither_mode=pipe_opts.dither_mode,
+                        dither_strength=pipe_opts.dither_strength,
+                        dark_mode=pipe_opts.dark_mode,
+                    )
                     self._cached_gray_key = gray_key
 
                 final_img = process_page_image(
@@ -1205,6 +1219,7 @@ def build_plugin_widget_class() -> type:
                     chapters=self._chapters,
                     orient=orient,
                     opts=pipe_opts,
+                    pre_dithered=True,
                 )
                 self.preview_canvas.set_pixmap(_pil_to_qpixmap(final_img, QImage, QPixmap))
                 self.lbl_page.setText(f"Page {self._current_page + 1} / {self._doc_pages}")

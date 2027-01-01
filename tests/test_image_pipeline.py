@@ -198,3 +198,74 @@ def test_auto_status_bar_height_and_effective_margins() -> None:
     assert 0 in drawn_bar.crop((0, 120 - h_bar, 400, 120)).tobytes()
     assert 0 not in drawn_bar.crop((0, 0, 400, 120 - h_bar)).tobytes()
 
+
+@pytest.mark.parametrize("bits", [1, 2])
+@pytest.mark.parametrize("strength", [0.0, 0.3, 0.7, 1.0])
+def test_ordered_dither_matches_float_reference(bits: int, strength: float) -> None:
+    from plugin.image_pipeline import _BAYER_4X4, _quantize_val
+
+    grad = _gradient_image(64, 64)
+    actual = apply_dithering(grad, bits=bits, dither_mode="ordered", strength=strength)
+    src = grad.tobytes()
+    spread = (255.0 if bits == 1 else 85.0) * strength
+    expected = bytearray(len(src))
+    for y in range(grad.height):
+        bayer_row = _BAYER_4X4[y & 3]
+        row_off = y * grad.width
+        for x in range(grad.width):
+            bayer_norm = (bayer_row[x & 3] - 128.0) / 256.0
+            expected[row_off + x] = _quantize_val(src[row_off + x] + bayer_norm * spread, bits)
+    assert actual.tobytes() == bytes(expected)
+
+
+def test_2bit_floyd_steinberg_full_strength_levels() -> None:
+    grad = _gradient_image(64, 64)
+    out = apply_dithering(grad, bits=2, dither_mode="floyd-steinberg", strength=1.0)
+    assert out.mode == "L"
+    unique = set(out.tobytes())
+    assert unique.issubset({0, 85, 170, 255})
+    assert len(unique) == 4
+
+
+@pytest.mark.parametrize("mode", ["xtc", "xtch"])
+@pytest.mark.parametrize("position", ["top", "bottom"])
+@pytest.mark.parametrize("dark_mode", [False, True])
+@pytest.mark.parametrize("orientation", ["portrait", "landscape-right"])
+def test_process_page_image_pre_dithered(
+    mode: str,
+    position: str,
+    dark_mode: bool,
+    orientation: str,
+) -> None:
+    orient = OrientationConfig.from_dimensions(200, 120, orientation)
+    bg = 0 if dark_mode else 255
+    pre_dithered = Image.new("L", (orient.render_width, orient.render_height), bg)
+    chapters = [ChapterSpan("Ch 1", 0, 4), ChapterSpan("Ch 2", 5, 9)]
+    opts = PipelineOptions(
+        mode=mode,
+        dither_mode="floyd-steinberg",
+        dark_mode=dark_mode,
+        show_page_number=True,
+        show_chapter_progress=True,
+        show_progress_bar=True,
+        progress_bar_ticks=True,
+        progress_position=position,
+        progress_height=28,
+    )
+    out = process_page_image(
+        pre_dithered, 2, 10, chapters, orient, opts, pre_dithered=True
+    )
+    assert out.size == (orient.phys_width, orient.phys_height)
+    allowed = {0, 255} if mode == "xtc" else {0, 85, 170, 255}
+    assert set(out.tobytes()).issubset(allowed)
+
+    # Rotate back to logical orientation to verify status strip ink and zero bright halo.
+    unrotated = (
+        out if orientation == "portrait" else out.transpose(Image.Transpose.ROTATE_270)
+    )
+    y0, y1 = (0, 28) if position == "top" else (orient.render_height - 28, orient.render_height)
+    strip = unrotated.crop((0, y0, orient.render_width, y1))
+    ink = 255 if dark_mode else 0
+    assert strip.getpixel((0, 0)) == bg
+    assert strip.getpixel((orient.render_width - 1, 27)) == bg
+    assert ink in strip.tobytes()

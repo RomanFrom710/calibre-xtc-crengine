@@ -320,16 +320,24 @@ class XTCConverter:
                         if debug_dir is not None:
                             cover_final.save(debug_dir / "page_0001_cover.png")
 
+                    bits = 2 if pipe_opts.mode == "xtch" else 1
                     for doc_idx in range(effective_doc_pages):
                         out_idx = doc_idx + cover_offset
-                        gray = session.render_page_gray8(doc_idx)
+                        page_img = session.render_page_processed(
+                            doc_idx,
+                            bits=bits,
+                            dither_mode=pipe_opts.dither_mode,
+                            dither_strength=pipe_opts.dither_strength,
+                            dark_mode=pipe_opts.dark_mode,
+                        )
                         final_img = process_page_image(
-                            gray,
+                            page_img,
                             page_index=out_idx,
                             total_pages=total_output_pages,
                             chapters=chapters,
                             orient=orient,
                             opts=pipe_opts,
+                            pre_dithered=True,
                         )
                         encoder.add_page(final_img)
                         if debug_dir is not None and out_idx < 10:

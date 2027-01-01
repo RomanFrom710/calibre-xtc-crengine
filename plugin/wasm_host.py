@@ -10,9 +10,11 @@ from __future__ import annotations
 import json
 import mimetypes
 import secrets
+import shutil
 import sys
+import tempfile
 import threading
-import time
+from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -35,8 +37,28 @@ class _BridgeState:
         self.registered_fonts: dict[str, Path] = {}
         self.registered_epubs: dict[str, Path] = {}
         self._lock = threading.Lock()
+        self._on_signal: Callable[[], None] | None = None
         self._next_id = 1
         self._pending: dict[str, tuple[threading.Event, dict[str, Any]]] = {}
+
+    def set_on_signal(self, cb: Callable[[], None] | None) -> None:
+        with self._lock:
+            self._on_signal = cb
+
+    def _notify(self) -> None:
+        with self._lock:
+            cb = self._on_signal
+        if cb is not None:
+            try:
+                cb()
+            except Exception:
+                pass
+
+    def mark_ready(self, payload: dict[str, Any]) -> None:
+        with self._lock:
+            self.ready_payload = payload
+            self.ready_event.set()
+        self._notify()
 
     def alloc_cmd(self) -> tuple[str, threading.Event]:
         with self._lock:
@@ -53,6 +75,7 @@ class _BridgeState:
                 ev, store = entry
                 store.update(payload)
                 ev.set()
+        self._notify()
 
     def pop_result(self, cmd_id: str) -> dict[str, Any]:
         with self._lock:
@@ -179,10 +202,10 @@ def _make_handler(state: _BridgeState) -> type[BaseHTTPRequestHandler]:
 
             if path == "/ready":
                 try:
-                    state.ready_payload = json.loads(body.decode("utf-8")) if body else {}
+                    ready_payload = json.loads(body.decode("utf-8")) if body else {}
                 except Exception as exc:
-                    state.ready_payload = {"error": str(exc)}
-                state.ready_event.set()
+                    ready_payload = {"error": str(exc)}
+                state.mark_ready(ready_payload)
                 self._send_json(200, {"ok": True})
                 return
 
@@ -258,16 +281,36 @@ class WasmBridgeServer:
 def _import_qt_webengine() -> tuple[Any, ...]:
     """Import Qt Core & WebEngine classes from Calibre's qt shim or PyQt6."""
     try:
-        from qt.core import QApplication, QUrl
+        from qt.core import QApplication, QEventLoop, QObject, QTimer, QUrl, pyqtSignal
         from qt.webengine import QWebEnginePage, QWebEngineProfile, QWebEngineSettings
 
-        return QApplication, QUrl, QWebEnginePage, QWebEngineProfile, QWebEngineSettings
+        return (
+            QApplication,
+            QEventLoop,
+            QObject,
+            QTimer,
+            QUrl,
+            pyqtSignal,
+            QWebEnginePage,
+            QWebEngineProfile,
+            QWebEngineSettings,
+        )
     except ImportError:
-        from PyQt6.QtCore import QUrl
+        from PyQt6.QtCore import QEventLoop, QObject, QTimer, QUrl, pyqtSignal
         from PyQt6.QtWebEngineCore import QWebEnginePage, QWebEngineProfile, QWebEngineSettings
         from PyQt6.QtWidgets import QApplication
 
-        return QApplication, QUrl, QWebEnginePage, QWebEngineProfile, QWebEngineSettings
+        return (
+            QApplication,
+            QEventLoop,
+            QObject,
+            QTimer,
+            QUrl,
+            pyqtSignal,
+            QWebEnginePage,
+            QWebEngineProfile,
+            QWebEngineSettings,
+        )
 
 
 class CrengineWasmSession:
@@ -277,9 +320,13 @@ class CrengineWasmSession:
         self.log = log
         self.timeout = timeout
         self._server = WasmBridgeServer()
+        self._profile_dir: Path | None = None
         self._profile: Any = None
         self._page: Any = None
         self._qapp: Any = None
+        self._notifier: Any = None
+        self._qt_event_loop_cls: Any = None
+        self._qt_timer_cls: Any = None
         self.available_faces: list[str] = []
         self.available_dicts: list[dict[str, Any]] = []
         self._started = False
@@ -288,23 +335,49 @@ class CrengineWasmSession:
     def start(self) -> None:
         if self._started:
             return
-        QApplication, QUrl, QWebEnginePage, QWebEngineProfile, QWebEngineSettings = (
-            _import_qt_webengine()
-        )
+        (
+            QApplication,
+            QEventLoop,
+            QObject,
+            QTimer,
+            QUrl,
+            pyqtSignal,
+            QWebEnginePage,
+            QWebEngineProfile,
+            QWebEngineSettings,
+        ) = _import_qt_webengine()
         app = QApplication.instance()
         if app is None:
             raise RuntimeError(
                 "Qt QApplication must be initialized before starting CrengineWasmSession"
             )
         self._qapp = app
+        self._qt_event_loop_cls = QEventLoop
+        self._qt_timer_cls = QTimer
+
+        class _EventNotifier(QObject):
+            signaled = pyqtSignal()
+
+        self._notifier = _EventNotifier()
+        self._server.state.set_on_signal(self._notifier.signaled.emit)
         self._server.start()
 
-        # Use an off-the-record isolated profile so we never mutate Calibre defaults.
-        self._profile = QWebEngineProfile()
-        try:
-            from calibre.utils.webengine import setup_profile
+        # Isolate every session's Chromium cache/storage directory so parallel workers
+        # and the GUI preview never contend on Calibre's shared cache_dir()/qwe/dp path.
+        self._profile_dir = Path(tempfile.mkdtemp(prefix="calibre_xtc_qwe_"))
+        cache_dir_path = self._profile_dir / "c"
+        storage_dir_path = self._profile_dir / "sp"
+        cache_dir_path.mkdir(parents=True, exist_ok=True)
+        storage_dir_path.mkdir(parents=True, exist_ok=True)
 
-            setup_profile(self._profile)
+        self._profile = QWebEngineProfile()
+        self._profile.setCachePath(str(cache_dir_path))
+        self._profile.setPersistentStoragePath(str(storage_dir_path))
+        try:
+            self._profile.setHttpCacheType(QWebEngineProfile.HttpCacheType.NoCache)
+            self._profile.setPersistentCookiesPolicy(
+                QWebEngineProfile.PersistentCookiesPolicy.NoPersistentCookies
+            )
         except Exception:
             pass
 
@@ -350,14 +423,50 @@ class CrengineWasmSession:
             )
 
     def _wait_for_event(self, event: threading.Event, description: str) -> None:
-        deadline = time.monotonic() + self.timeout
-        while not event.is_set():
-            if self._closed:
-                raise RuntimeError("CREngine WASM session was closed")
-            if time.monotonic() > deadline:
-                raise TimeoutError(f"Timed out waiting for {description}")
-            self._qapp.processEvents()
-            event.wait(0.01)
+        if event.is_set():
+            return
+        if self._closed:
+            raise RuntimeError("CREngine WASM session was closed")
+
+        QEventLoop = self._qt_event_loop_cls
+        QTimer = self._qt_timer_cls
+        loop = QEventLoop()
+
+        def on_wake() -> None:
+            if event.is_set() or self._closed:
+                loop.quit()
+
+        notifier = self._notifier
+        if notifier is not None:
+            notifier.signaled.connect(on_wake)
+
+        fallback_timer = QTimer()
+        fallback_timer.setInterval(100)
+        fallback_timer.timeout.connect(on_wake)
+        fallback_timer.start()
+
+        timeout_timer = QTimer()
+        timeout_timer.setSingleShot(True)
+        timeout_timer.timeout.connect(loop.quit)
+        timeout_timer.start(max(1, int(self.timeout * 1000)))
+
+        try:
+            # Re-check after connecting signal to avoid a lost wakeup race.
+            if not event.is_set() and not self._closed:
+                loop.exec(QEventLoop.ProcessEventsFlag.ExcludeUserInputEvents)
+        finally:
+            fallback_timer.stop()
+            timeout_timer.stop()
+            if notifier is not None:
+                try:
+                    notifier.signaled.disconnect(on_wake)
+                except Exception:
+                    pass
+
+        if self._closed:
+            raise RuntimeError("CREngine WASM session was closed")
+        if not event.is_set():
+            raise TimeoutError(f"Timed out waiting for {description}")
 
     def _call(self, op: str, **kwargs: Any) -> dict[str, Any]:
         if not self._started:
@@ -405,10 +514,42 @@ class CrengineWasmSession:
             )
         return Image.frombytes("L", (width, height), data)
 
+    def render_page_processed(
+        self,
+        page_index: int,
+        *,
+        bits: int,
+        dither_mode: str = "floyd-steinberg",
+        dither_strength: float = 0.7,
+        dark_mode: bool = False,
+    ) -> Image.Image:
+        res = self._call(
+            "render_page",
+            pageIndex=int(page_index),
+            bits=int(bits),
+            ditherMode=str(dither_mode),
+            ditherStrength=float(dither_strength),
+            darkMode=bool(dark_mode),
+        )
+        width = int(res["width"])
+        height = int(res["height"])
+        data = res["data"]
+        if len(data) != width * height:
+            raise RuntimeError(
+                f"Unexpected frame size: got {len(data)} bytes for {width}x{height}"
+            )
+        return Image.frombytes("L", (width, height), data)
+
     def close(self) -> None:
         if self._closed:
             return
         self._closed = True
+        self._server.state.set_on_signal(None)
+        if self._notifier is not None:
+            try:
+                self._notifier.signaled.emit()
+            except Exception:
+                pass
         try:
             self._server.close()
         finally:
@@ -443,6 +584,19 @@ class CrengineWasmSession:
                     pass
                 del profile
                 _flush_deferred_deletes()
+            if self._notifier is not None:
+                notifier = self._notifier
+                self._notifier = None
+                try:
+                    notifier.deleteLater()
+                except Exception:
+                    pass
+                del notifier
+                _flush_deferred_deletes()
+            if self._profile_dir is not None:
+                profile_dir = self._profile_dir
+                self._profile_dir = None
+                shutil.rmtree(profile_dir, ignore_errors=True)
 
     def __enter__(self) -> CrengineWasmSession:
         self.start()
