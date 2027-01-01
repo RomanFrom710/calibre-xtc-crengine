@@ -294,7 +294,9 @@ def _strip_leading_marker(text: str, label: str) -> str:
     if not stripped or not label:
         return stripped
     esc = re.escape(label)
-    pattern = re.compile(rf"^(?:\[\s*{esc}\s*\]|\(\s*{esc}\s*\)|{esc}[.)\]:]?)\s+", re.IGNORECASE)
+    pattern = re.compile(
+        rf"^(?:\[\s*{esc}\s*\]|\(\s*{esc}\s*\)|{esc}[.)\]:]?)(?:\s+|$)", re.IGNORECASE
+    )
     return pattern.sub("", stripped, count=1).strip()
 
 
@@ -747,15 +749,22 @@ def _resolve_target_nodes(
     # Case A: Block container or inline anchor promoted to its enclosing block.
     container: ET.Element | None = raw_target if tag in _BLOCK_TAGS else None
     if container is None and tag in _INLINE_TAGS:
-        cur = parent_map.get(raw_target)
-        while cur is not None:
-            ctag = _local_tag(cur.tag)
-            if ctag in ("body", "html"):
-                break
-            if ctag in _BLOCK_TAGS:
-                container = cur
-                break
-            cur = parent_map.get(cur)
+        if any(
+            _local_tag(ch.tag) in _BLOCK_TAGS or _local_tag(ch.tag) in _HEADING_TAGS
+            for ch in raw_target
+        ):
+            # FB2EPUB wraps entire multi-block notes inside <span id="..."> directly under <body>.
+            container = raw_target
+        else:
+            cur = parent_map.get(raw_target)
+            while cur is not None:
+                ctag = _local_tag(cur.tag)
+                if ctag in ("body", "html"):
+                    break
+                if ctag in _BLOCK_TAGS:
+                    container = cur
+                    break
+                cur = parent_map.get(cur)
     if container is None:
         return None
 
@@ -1178,13 +1187,21 @@ def _is_document_effectively_empty(
                 if (el.tail or "").strip():
                     return False
                 continue
-            if tag in _HEADING_TAGS:
+            if tag in _HEADING_TAGS or (
+                tag in ("div", "p")
+                and not any(
+                    d in ignored or _local_tag(d.tag) in ("img", "image", "svg") for d in el.iter()
+                )
+            ):
                 txt = _collapse_ws(_elem_text(el))
                 if txt and not _EMPTY_HEADING_RE.match(txt):
-                    return False
-                if (el.tail or "").strip():
-                    return False
-                continue
+                    if tag in _HEADING_TAGS:
+                        return False
+                    # Fall through for non-boilerplate div/p so ignored descendants still work.
+                else:
+                    if (el.tail or "").strip():
+                        return False
+                    continue
             if not _walk(el):
                 return False
             if (el.tail or "").strip():
@@ -1243,6 +1260,8 @@ def _compute_note_only_files(
 def transform_epub_footnotes_detailed(
     files: dict[str, bytes],
     mode: str = DEFAULT_FOOTNOTE_MODE,
+    *,
+    mark_refs: bool = False,
 ) -> FootnoteTransformResult:
     """Analyze and optionally transform footnotes inside an EPUB file map.
 
@@ -1270,6 +1289,20 @@ def transform_epub_footnotes_detailed(
     targets, refs, stats = _detect_footnotes(docs, spine_order=spine_order, sup_classes=sup_classes)
     note_only_files = _compute_note_only_files(targets, docs) if targets else set()
     if not targets or norm_mode == "off":
+        if targets and norm_mode == "off" and mark_refs:
+            marked_docs: set[str] = set()
+            for ref in refs:
+                _add_class(ref.a_el, "xtc-fn-ref")
+                marked_docs.add(ref.doc_path)
+            updated_off = dict(files)
+            for doc_path in marked_docs:
+                updated_off[doc_path] = _serialize_xhtml(docs[doc_path])
+            return FootnoteTransformResult(
+                files=updated_off,
+                stats=stats,
+                empty_note_files=set(),
+                note_only_files=note_only_files,
+            )
         return FootnoteTransformResult(
             files=dict(files),
             stats=stats,
@@ -1293,6 +1326,36 @@ def transform_epub_footnotes_detailed(
             pmap = parent_maps[target.doc_path]
             if len(target.all_nodes) == 1:
                 node = target.all_nodes[0]
+                if _local_tag(node.tag) in _INLINE_TAGS:
+                    node.tag = f"{{{ns}}}div" if ns else "div"
+                if len(node) >= 2:
+                    first_child = node[0]
+                    first_tag = _local_tag(first_child.tag)
+                    first_txt = _collapse_ws(_elem_text(first_child))
+                    label_matches = bool(
+                        target.label and _normalize_label(first_txt) == target.label
+                    )
+                    if (
+                        first_tag in (_HEADING_TAGS | {"div", "p"})
+                        and first_txt
+                        and len(first_txt) <= 24
+                        and (label_matches or _EMPTY_HEADING_RE.match(first_txt))
+                        and _local_tag(node[1].tag) == "p"
+                    ):
+                        node.remove(first_child)
+                        if target.label:
+                            first_p = node[0]
+                            lbl_span = _make_el(ns, "span", {"class": "xtc-fn-label"})
+                            lbl_span.text = f"{target.label}. "
+                            first_text = first_p.text or ""
+                            lbl_span.tail = _strip_leading_marker(first_text, target.label)
+                            first_p.text = ""
+                            first_p.insert(0, lbl_span)
+                            _inject_style(
+                                doc_root,
+                                ".xtc-fn-label { font-weight: bold; }",
+                                "xtc-fn-style",
+                            )
                 _add_class(node, "footnote")
                 if not _get_id(node):
                     node.attrib["id"] = target.target_id
@@ -1332,6 +1395,9 @@ def transform_epub_footnotes_detailed(
         for ref in refs:
             if ref.shorten_marker and ref.label:
                 _shorten_marker_in_link(ref.a_el, ref.label)
+                modified_docs.add(ref.doc_path)
+            if mark_refs:
+                _add_class(ref.a_el, "xtc-fn-ref")
                 modified_docs.add(ref.doc_path)
 
     elif norm_mode == "inline":

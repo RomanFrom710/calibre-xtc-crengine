@@ -58,7 +58,7 @@ class PipelineOptions:
     show_progress_bar: bool = True
     progress_bar_ticks: bool = True
     progress_position: str = "bottom"
-    progress_height: int = 24
+    progress_height: int = 0  # 0 = auto-fit enabled elements
     progress_font_size: int = 14
     margin_left: int = 16
     margin_right: int = 16
@@ -216,6 +216,61 @@ def any_status_enabled(opts: PipelineOptions) -> bool:
     )
 
 
+def _measure_status_text_ink(
+    font: ImageFont.FreeTypeFont | ImageFont.ImageFont,
+) -> tuple[int, int]:
+    """Return ``(top_offset, ink_height)`` for representative status text."""
+    scratch = Image.new("L", (1, 1), 255)
+    draw = ImageDraw.Draw(scratch)
+    bbox = draw.textbbox((0, 0), "09/%Ch•", font=font)
+    return int(bbox[1]), max(1, int(bbox[3] - bbox[1]))
+
+
+def compute_status_bar_height(
+    opts: PipelineOptions,
+    font: ImageFont.FreeTypeFont | ImageFont.ImageFont | None = None,
+) -> int:
+    """Compute reserved status bar height in pixels (0 if disabled, Auto when <= 0)."""
+    if not any_status_enabled(opts):
+        return 0
+    manual = int(opts.progress_height)
+    if manual > 0:
+        return max(8, manual)
+
+    has_text = bool(opts.show_page_number or opts.show_chapter_progress)
+    has_bar = bool(opts.show_progress_bar)
+    has_ticks = bool(has_bar and opts.progress_bar_ticks)
+    status_font = font if font is not None else _load_status_font(opts.progress_font_size)
+    text_ink_h = _measure_status_text_ink(status_font)[1] if has_text else 0
+    bar_line_h = 3
+    tick_over = 2 if has_ticks else 0
+    bar_total_h = (bar_line_h + 2 * tick_over) if has_bar else 0
+
+    if has_bar and has_text:
+        return 2 + bar_total_h + (1 if has_ticks else 2) + text_ink_h + 2
+    if has_text:
+        return 3 + text_ink_h + 2
+    return 2 + bar_total_h + 2
+
+
+def effective_page_margins(
+    margin_left: int,
+    margin_top: int,
+    margin_right: int,
+    margin_bottom: int,
+    opts: PipelineOptions,
+    font: ImageFont.FreeTypeFont | ImageFont.ImageFont | None = None,
+) -> tuple[int, int, int, int]:
+    """Ensure the margin on the status bar side fits the bar without double-reserving."""
+    bar_h = compute_status_bar_height(opts, font=font)
+    if bar_h > 0:
+        if opts.progress_position == "top":
+            margin_top = max(margin_top, bar_h)
+        else:
+            margin_bottom = max(margin_bottom, bar_h)
+    return margin_left, margin_top, margin_right, margin_bottom
+
+
 def draw_status_bar(
     gray_img: Image.Image,
     page_index: int,
@@ -232,9 +287,13 @@ def draw_status_bar(
     if not any_status_enabled(opts) or total_pages <= 0:
         return gray_img
 
+    status_font = font if font is not None else _load_status_font(opts.progress_font_size)
+    bar_area_h = compute_status_bar_height(opts, font=status_font)
+    if bar_area_h <= 0:
+        return gray_img
+
     result = gray_img.copy()
     width, height = result.size
-    bar_area_h = max(12, int(opts.progress_height))
     draw = ImageDraw.Draw(result)
 
     if opts.progress_position == "top":
@@ -244,12 +303,13 @@ def draw_status_bar(
         area_top = max(0, height - bar_area_h)
         area_bottom = height
 
+    eff_h = max(1, area_bottom - area_top)
+
     # Clear reserved strip cleanly to white before drawing crisp black elements.
     draw.rectangle([(0, area_top), (width - 1, area_bottom - 1)], fill=255)
 
     left_x = max(0, min(width - 1, opts.margin_left))
     right_x = max(left_x + 1, width - max(0, opts.margin_right))
-    status_font = font if font is not None else _load_status_font(opts.progress_font_size)
 
     display_page = page_index + 1
     parts: list[str] = []
@@ -271,17 +331,51 @@ def draw_status_bar(
             else:
                 parts.append(f"Ch {ch_curr}/{ch_total}")
 
-    text_y = area_top + 1
-    if opts.show_progress_bar:
-        line_h = 3 if bar_area_h >= 20 else 2
-        if opts.progress_position == "top":
-            bar_y0 = area_bottom - line_h - 1
-            text_y = area_top + 1
-        else:
-            bar_y0 = area_top + 2
-            text_y = bar_y0 + line_h + 2
-        bar_y1 = min(area_bottom - 1, bar_y0 + line_h - 1)
+    label = "  •  ".join(parts) if parts else ""
+    bx0 = by0 = text_w = ink_h = 0
+    if label:
+        bx0, by0, bx1, by1 = draw.textbbox((0, 0), label, font=status_font)
+        text_w = max(1, int(bx1 - bx0))
+        ink_h = max(1, int(by1 - by0))
 
+    bar_y0 = bar_y1 = 0
+    text_ink_top = area_top
+    if opts.show_progress_bar and label:
+        line_h = 3 if eff_h >= 20 else 2
+        tick_over = 2 if opts.progress_bar_ticks else 0
+        gap = 1 if tick_over else 2
+        block_h = line_h + 2 * tick_over + gap + ink_h
+        edge_pad = min(2, max(0, eff_h - block_h))
+        if opts.progress_position == "top":
+            text_ink_top = area_top + edge_pad
+            bar_y0 = text_ink_top + ink_h + gap + tick_over
+            bar_y1 = min(area_bottom - 1 - tick_over, bar_y0 + line_h - 1)
+            bar_y1 = max(bar_y0, bar_y1)
+        else:
+            text_ink_top = area_bottom - edge_pad - ink_h
+            bar_y1 = text_ink_top - gap - tick_over - 1
+            bar_y0 = max(area_top + tick_over, bar_y1 - line_h + 1)
+            bar_y1 = max(bar_y0, bar_y1)
+    elif opts.show_progress_bar:
+        line_h = 3 if eff_h >= 10 else 2
+        tick_over = 2 if opts.progress_bar_ticks else 0
+        if opts.progress_position == "top":
+            bar_y1 = area_bottom - 1 - tick_over
+            bar_y0 = max(area_top + tick_over, bar_y1 - line_h + 1)
+            bar_y1 = max(bar_y0, bar_y1)
+        else:
+            edge_pad = min(2, max(0, (eff_h - line_h - 2 * tick_over) // 2))
+            bar_y1 = area_bottom - 1 - edge_pad - tick_over
+            bar_y0 = max(area_top + tick_over, bar_y1 - line_h + 1)
+            bar_y1 = max(bar_y0, bar_y1)
+    elif label:
+        edge_pad = min(2, max(0, eff_h - ink_h))
+        if opts.progress_position == "top":
+            text_ink_top = area_top + edge_pad
+        else:
+            text_ink_top = max(area_top, area_bottom - edge_pad - ink_h)
+
+    if opts.show_progress_bar:
         # Bar track (1px black outline) and filled portion.
         draw.rectangle([(left_x, bar_y0), (right_x, bar_y1)], fill=255, outline=0, width=1)
         span_w = max(1, right_x - left_x)
@@ -298,19 +392,14 @@ def draw_status_bar(
                     tx = left_x + int(round(span_w * (ch.start_page / total_pages)))
                     tx = max(left_x, min(right_x, tx))
                     draw.line([(tx, tick_top), (tx, tick_bottom)], fill=0, width=1)
-    else:
-        bbox = draw.textbbox((0, 0), "0", font=status_font)
-        text_h = max(1, bbox[3] - bbox[1])
-        text_y = area_top + max(0, (bar_area_h - text_h) // 2)
 
-    if parts:
-        label = "  •  ".join(parts)
-        bbox = draw.textbbox((0, 0), label, font=status_font)
-        text_w = bbox[2] - bbox[0]
-        text_x = left_x if len(parts) == 1 and not opts.show_page_number else max(
-            left_x, right_x - text_w
+    if label:
+        desired_left = (
+            left_x
+            if len(parts) == 1 and not opts.show_page_number
+            else max(left_x, right_x - text_w)
         )
-        draw.text((text_x, text_y), label, fill=0, font=status_font)
+        draw.text((desired_left - bx0, text_ink_top - by0), label, fill=0, font=status_font)
 
     return result
 

@@ -246,7 +246,7 @@ class XTCOutputPlugin(OutputFormatPlugin):
         OptionRecommendation(
             name="xtc_progress_height",
             recommended_value=DEFAULT_PROGRESS_HEIGHT,
-            help="Reserved status bar height in pixels.",
+            help="Reserved status bar height in pixels (0 = auto-fit enabled elements).",
         ),
         OptionRecommendation(
             name="xtc_progress_font_size",

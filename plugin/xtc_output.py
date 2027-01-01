@@ -50,7 +50,7 @@ from .footnotes import build_footnote_warning
 from .image_pipeline import (
     ChapterSpan,
     PipelineOptions,
-    any_status_enabled,
+    effective_page_margins,
     prepare_cover_image,
     process_page_image,
 )
@@ -86,12 +86,9 @@ def build_crengine_settings(
     m_top = int(_opt(opts, "xtc_margin_top", DEFAULT_MARGIN_TOP))
     m_right = int(_opt(opts, "xtc_margin_right", DEFAULT_MARGIN_RIGHT))
     m_bottom = int(_opt(opts, "xtc_margin_bottom", DEFAULT_MARGIN_BOTTOM))
-
-    if any_status_enabled(pipe_opts):
-        if pipe_opts.progress_position == "top":
-            m_top += int(pipe_opts.progress_height)
-        else:
-            m_bottom += int(pipe_opts.progress_height)
+    m_left, m_top, m_right, m_bottom = effective_page_margins(
+        m_left, m_top, m_right, m_bottom, pipe_opts
+    )
 
     return {
         "width": orient.render_width,

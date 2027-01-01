@@ -390,6 +390,10 @@ class CrengineWasmSession:
     def apply_settings(self, settings: dict[str, Any]) -> dict[str, Any]:
         return self._call("apply_settings", settings=settings)
 
+    def find_pages_by_class(self, classes: list[str] | tuple[str, ...]) -> list[int]:
+        res = self._call("find_pages_by_class", classes=",".join(classes))
+        return [int(p) for p in (res.get("pages") or [])]
+
     def render_page_gray8(self, page_index: int) -> Image.Image:
         res = self._call("render_page", pageIndex=int(page_index))
         width = int(res["width"])

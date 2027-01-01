@@ -17,6 +17,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <set>
 #include <sstream>
 #include <string>
 #include <sys/stat.h>
@@ -34,6 +35,8 @@
 #include <lvgraydrawbuf.h>
 #include <lvstreamutils.h>
 #include <ldomdocument.h>
+#include <ldomnode.h>
+#include <ldomxpointer.h>
 #include <lvtocitem.h>
 #include <textlang.h>
 
@@ -535,6 +538,98 @@ public:
         return arr;
     }
 
+    val findPagesByClass(std::string classTokensCsv) {
+        val arr = val::array();
+        if (!m_docLoaded) {
+            return arr;
+        }
+        std::vector<std::string> wanted;
+        std::stringstream ss(classTokensCsv);
+        std::string item;
+        while (std::getline(ss, item, ',')) {
+            size_t start = 0;
+            while (start < item.size() && std::isspace(static_cast<unsigned char>(item[start]))) {
+                ++start;
+            }
+            size_t end = item.size();
+            while (end > start && std::isspace(static_cast<unsigned char>(item[end - 1]))) {
+                --end;
+            }
+            if (end > start) {
+                wanted.push_back(toLowerAscii(item.substr(start, end - start)));
+            }
+        }
+        if (wanted.empty()) {
+            return arr;
+        }
+        if (m_layoutDirty) {
+            relayout();
+        }
+        ldomDocument* doc = m_view->getDocument();
+        const int pageCount = m_view->getPageCount();
+        if (!doc || pageCount <= 0) {
+            return arr;
+        }
+        ldomNode* root = doc->getRootNode();
+        if (!root) {
+            return arr;
+        }
+        std::set<int> pages;
+        std::vector<ldomNode*> stack;
+        stack.push_back(root);
+        while (!stack.empty()) {
+            ldomNode* node = stack.back();
+            stack.pop_back();
+            if (!node || !node->isElement()) {
+                continue;
+            }
+            bool matched = false;
+            const lString32 clsAttr = node->getAttributeValue("class");
+            if (!clsAttr.empty()) {
+                const std::string clsStr = toLowerAscii(std::string(LCSTR(clsAttr)));
+                size_t pos = 0;
+                while (pos < clsStr.size() && !matched) {
+                    while (pos < clsStr.size() && std::isspace(static_cast<unsigned char>(clsStr[pos]))) {
+                        ++pos;
+                    }
+                    size_t tokStart = pos;
+                    while (pos < clsStr.size() && !std::isspace(static_cast<unsigned char>(clsStr[pos]))) {
+                        ++pos;
+                    }
+                    if (pos > tokStart) {
+                        const std::string tok = clsStr.substr(tokStart, pos - tokStart);
+                        for (const std::string& w : wanted) {
+                            if (tok == w) {
+                                matched = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if (matched) {
+                ldomNode* textNode = node->getFirstTextChild(true);
+                ldomXPointer xp(textNode ? textNode : node, 0);
+                lvPoint pt = xp.toPoint();
+                if (pt.y >= 0) {
+                    const int page = m_view->getBookmarkPage(xp);
+                    if (page >= 0 && page < pageCount) {
+                        pages.insert(page);
+                    }
+                }
+                continue;
+            }
+            const int childCount = node->getChildCount();
+            for (int i = childCount - 1; i >= 0; --i) {
+                stack.push_back(node->getChildNode(static_cast<lUInt32>(i)));
+            }
+        }
+        for (int p : pages) {
+            arr.call<void>("push", p);
+        }
+        return arr;
+    }
+
     val getActiveHyphenationInfo() {
         val info = val::object();
         info.set("mode", m_hyphMode);
@@ -703,5 +798,6 @@ EMSCRIPTEN_BINDINGS(crengine_ng_bridge) {
         .function("renderPageGray8", &CrengineRenderer::renderPageGray8)
         .function("getDocumentInfo", &CrengineRenderer::getDocumentInfo)
         .function("getToc", &CrengineRenderer::getToc)
+        .function("findPagesByClass", &CrengineRenderer::findPagesByClass)
         .function("getActiveHyphenationInfo", &CrengineRenderer::getActiveHyphenationInfo);
 }

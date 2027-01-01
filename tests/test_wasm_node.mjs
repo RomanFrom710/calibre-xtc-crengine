@@ -546,6 +546,66 @@ async function main() {
       `Mid-word soft hyphen must stay invisible when unbroken for ${face}`
     );
   }
+
+  // Test DOM class-to-page lookup used by GUI "Jump to example".
+  function buildTaggedFnEpub() {
+    const ch1 = `<?xml version="1.0" encoding="utf-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml" xml:lang="en">
+<body>
+  <p>Chapter one with a marked ref<a class="a xtc-fn-ref" href="#n1">[1]</a>.</p>
+</body></html>`;
+    const ch2 = `<?xml version="1.0" encoding="utf-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml" xml:lang="en">
+<body>
+  <p>Chapter two with an inline note <span class="xtc-fn-inline">[2: Example.]</span>.</p>
+</body></html>`;
+    const opf = `<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="2.0" unique-identifier="uid">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:identifier id="uid">urn:uuid:33333333-4444-5555-6666-777777777777</dc:identifier>
+    <dc:title>Find Pages Test</dc:title>
+    <dc:language>en</dc:language>
+  </metadata>
+  <manifest>
+    <item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
+    <item id="ch2" href="ch2.xhtml" media-type="application/xhtml+xml"/>
+  </manifest>
+  <spine><itemref idref="ch1"/><itemref idref="ch2"/></spine>
+</package>`;
+    const container = `<?xml version="1.0" encoding="utf-8"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles>
+</container>`;
+    return buildStoreZip([
+      { name: "mimetype", data: "application/epub+zip" },
+      { name: "META-INF/container.xml", data: container },
+      { name: "OEBPS/content.opf", data: opf },
+      { name: "OEBPS/ch1.xhtml", data: ch1 },
+      { name: "OEBPS/ch2.xhtml", data: ch2 },
+    ]);
+  }
+  const fnRenderer = new mod.CrengineRenderer(480, 800);
+  let fnPages = [];
+  try {
+    fnRenderer.setBaseStyleSheet(baseCss);
+    fnRenderer.setFontFace("Literata");
+    fnRenderer.setFontSize(26);
+    const fnEpub = buildTaggedFnEpub();
+    const fnPtr = copyIntoWasm(mod, fnEpub);
+    try {
+      assert.equal(fnRenderer.loadEpubFromMemory(fnPtr, fnEpub.length), true);
+    } finally {
+      mod._free(fnPtr);
+    }
+    const totalFnPages = fnRenderer.relayout();
+    assert.equal(totalFnPages, 2, `Expected 2 pages, got ${totalFnPages}`);
+    fnPages = fnRenderer.findPagesByClass("xtc-fn-ref,xtc-fn-inline");
+    assert.deepEqual(fnPages, [0, 1], `Unexpected findPagesByClass result: ${JSON.stringify(fnPages)}`);
+    assert.deepEqual(fnRenderer.findPagesByClass("nonexistent-class"), []);
+  } finally {
+    fnRenderer.delete();
+  }
+
   console.log(
     JSON.stringify({
       status: "ok",
@@ -558,6 +618,7 @@ async function main() {
       landscapePages,
       stats0,
       hyphenInkDiffs,
+      fnPages,
       weight400Mean: Number(w400.mean.toFixed(2)),
       weight700Mean: Number(w700.mean.toFixed(2)),
       gamma06Mean: Number(gLow.mean.toFixed(2)),

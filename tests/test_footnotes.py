@@ -495,3 +495,108 @@ def test_false_positive_guards() -> None:
         {"content.opf": opf, "ch1.xhtml": ch1, "ch2.xhtml": ch2}, "off"
     )
     assert stats.count == 0
+
+
+def test_fb2epub_span_wrapped_notes_and_title_div_cleanup(tmp_path: Path) -> None:
+    opf = """<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="2.0">
+  <manifest>
+    <item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>
+    <item id="css" href="style.css" media-type="text/css"/>
+    <item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
+    <item id="ch2" href="ch2.xhtml" media-type="application/xhtml+xml"/>
+  </manifest>
+  <spine toc="ncx">
+    <itemref idref="ch1"/>
+    <itemref idref="ch2"/>
+  </spine>
+</package>"""
+    ncx = """<?xml version="1.0" encoding="utf-8"?>
+<ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1">
+  <head><meta name="dtb:uid" content="id"/></head>
+  <docTitle><text>Book</text></docTitle>
+  <navMap>
+    <navPoint id="p1" playOrder="1">
+      <navLabel><text>Chapter 1</text></navLabel>
+      <content src="ch1.xhtml"/>
+    </navPoint>
+    <navPoint id="p2" playOrder="2">
+      <navLabel><text>Примечания</text></navLabel>
+      <content src="ch2.xhtml"/>
+    </navPoint>
+  </navMap>
+</ncx>"""
+    css = ".a { font-size: 0.7em; vertical-align: super; }"
+    ch1 = """<?xml version="1.0" encoding="utf-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml">
+  <head><link rel="stylesheet" href="style.css" type="text/css"/></head>
+  <body>
+    <p>First claim<a href="ch2.xhtml#id72" class="a">[1]</a> in text.</p>
+    <p>Second claim<a href="ch2.xhtml#id71" class="a">[2]</a> in text.</p>
+  </body>
+</html>"""
+    ch2 = """<?xml version="1.0" encoding="utf-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml">
+  <head><link rel="stylesheet" href="style.css" type="text/css"/></head>
+  <body>
+    <div class="title"><p class="p">Примечания</p></div>
+    <span id="id72"><div class="title1"><p class="p">1</p></div>
+      <p class="p1">First endnote body text.</p></span>
+    <span id="id71"><div class="title1"><p class="p">2</p></div>
+      <p class="p1">Second endnote first para.</p>
+      <p class="p1">Second endnote second para.</p></span>
+  </body>
+</html>"""
+
+    src = tmp_path / "fb2epub.epub"
+    with zipfile.ZipFile(src, "w") as zf:
+        zf.writestr("mimetype", "application/epub+zip")
+        zf.writestr("OPS/content.opf", opf)
+        zf.writestr("OPS/toc.ncx", ncx)
+        zf.writestr("OPS/style.css", css)
+        zf.writestr("OPS/ch1.xhtml", ch1)
+        zf.writestr("OPS/ch2.xhtml", ch2)
+
+    # off without mark_refs preserves ch1 bytes; off with mark_refs tags xtc-fn-ref.
+    dst_off_raw = tmp_path / "off_raw.epub"
+    _, stats_raw = postprocess_epub_zip_with_stats(src, dst_off_raw, footnote_mode="off")
+    assert stats_raw.count == 2
+    assert stats_raw.max_paragraphs == 2
+    assert stats_raw.longest_label == "2"
+    with zipfile.ZipFile(dst_off_raw, "r") as zf:
+        assert "xtc-fn-ref" not in zf.read("OPS/ch1.xhtml").decode("utf-8")
+
+    dst_off_mark = tmp_path / "off_mark.epub"
+    postprocess_epub_zip_with_stats(src, dst_off_mark, footnote_mode="off", mark_footnote_refs=True)
+    with zipfile.ZipFile(dst_off_mark, "r") as zf:
+        assert 'class="a xtc-fn-ref"' in zf.read("OPS/ch1.xhtml").decode("utf-8")
+
+    # bottom promotes <span> -> <div>, strips .title1 header, prepends bold label, marks refs.
+    dst_bot = tmp_path / "bot.epub"
+    postprocess_epub_zip_with_stats(src, dst_bot, footnote_mode="bottom", mark_footnote_refs=True)
+    with zipfile.ZipFile(dst_bot, "r") as zf:
+        ch1_bot = zf.read("OPS/ch1.xhtml").decode("utf-8")
+        ch2_bot = zf.read("OPS/ch2.xhtml").decode("utf-8")
+        ncx_bot = zf.read("OPS/toc.ncx").decode("utf-8")
+        assert "xtc-fn-ref" in ch1_bot
+        assert "<div" in ch2_bot and 'id="id72"' in ch2_bot and 'class="footnote"' in ch2_bot
+        assert "<span id=\"id72\"" not in ch2_bot
+        assert "title1" not in ch2_bot
+        assert 'class="xtc-fn-label">1. ' in ch2_bot
+        assert "First endnote body text." in ch2_bot
+        assert "ch2.xhtml" not in ncx_bot
+
+    # inline and after-paragraph remove emptied ch2.xhtml from spine and NCX.
+    for mode, marker in (("inline", "xtc-fn-inline"), ("after-paragraph", "xtc-fn-mark")):
+        dst_m = tmp_path / f"{mode}.epub"
+        postprocess_epub_zip_with_stats(src, dst_m, footnote_mode=mode, mark_footnote_refs=True)
+        with zipfile.ZipFile(dst_m, "r") as zf:
+            ch1_m = zf.read("OPS/ch1.xhtml").decode("utf-8")
+            opf_m = zf.read("OPS/content.opf").decode("utf-8")
+            ncx_m = zf.read("OPS/toc.ncx").decode("utf-8")
+            assert marker in ch1_m
+            assert "First endnote body text." in ch1_m
+            assert "Second endnote second para." in ch1_m
+            assert 'idref="ch2"' not in opf_m
+            assert "ch2.xhtml" not in ncx_m
+

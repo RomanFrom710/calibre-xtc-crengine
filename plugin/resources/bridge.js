@@ -231,6 +231,11 @@
           });
           break;
         }
+        case "find_pages_by_class": {
+          const pages = renderer.findPagesByClass(String(cmd.classes || ""));
+          await apiPostJson(`/result/${cmd.id}`, { ok: true, pages });
+          break;
+        }
         default:
           throw new Error(`Unknown command: ${cmd.op}`);
       }

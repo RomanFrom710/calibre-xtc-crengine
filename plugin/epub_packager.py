@@ -203,6 +203,7 @@ def postprocess_epub_zip_with_stats(
     clean_css_enabled: bool = False,
     strip_cover_spine: bool = False,
     footnote_mode: str = DEFAULT_FOOTNOTE_MODE,
+    mark_footnote_refs: bool = False,
 ) -> tuple[Path, FootnoteStats]:
     """Optionally transform footnotes, sanitize CSS/XHTML, and clean OPF spine & NCX TOC."""
     with zipfile.ZipFile(src_epub, "r") as zin:
@@ -212,7 +213,9 @@ def postprocess_epub_zip_with_stats(
     # Pass HTML + CSS + OPF so spine order and stylesheet superscript classes inform detection.
     analysis_exts = _HTML_EXTS + (".css", ".opf")
     analysis_files = {k: v for k, v in raw_map.items() if k.lower().endswith(analysis_exts)}
-    fn_res = transform_epub_footnotes_detailed(analysis_files, mode=footnote_mode)
+    fn_res = transform_epub_footnotes_detailed(
+        analysis_files, mode=footnote_mode, mark_refs=mark_footnote_refs
+    )
     for k, v in fn_res.files.items():
         if k.lower().endswith(_HTML_EXTS):
             raw_map[k] = v

@@ -132,3 +132,69 @@ def test_prepare_cover_respects_landscape_keep_portrait_and_dark_mode() -> None:
     out_inv = prepare_cover_image(cover, orient, opts_inv)
     assert out_inv.size == (480, 800)
     assert out_inv.getpixel((240, 400)) == 0  # Inverted
+
+
+def test_auto_status_bar_height_and_effective_margins() -> None:
+    from plugin.image_pipeline import compute_status_bar_height, effective_page_margins
+
+    opts_off = PipelineOptions(
+        show_page_number=False, show_chapter_progress=False, show_progress_bar=False
+    )
+    assert compute_status_bar_height(opts_off) == 0
+    assert effective_page_margins(10, 12, 10, 8, opts_off) == (10, 12, 10, 8)
+
+    opts_bar_only = PipelineOptions(
+        show_page_number=False,
+        show_chapter_progress=False,
+        show_progress_bar=True,
+        progress_bar_ticks=True,
+        progress_height=0,
+    )
+    opts_text_only = PipelineOptions(
+        show_page_number=True,
+        show_chapter_progress=True,
+        show_progress_bar=False,
+        progress_height=0,
+        progress_font_size=14,
+    )
+    opts_both = PipelineOptions(
+        show_page_number=True,
+        show_chapter_progress=True,
+        show_progress_bar=True,
+        progress_bar_ticks=True,
+        progress_height=0,
+        progress_font_size=14,
+    )
+    opts_manual = PipelineOptions(
+        show_page_number=True,
+        show_progress_bar=False,
+        progress_height=30,
+    )
+
+    h_bar = compute_status_bar_height(opts_bar_only)
+    h_text = compute_status_bar_height(opts_text_only)
+    h_both = compute_status_bar_height(opts_both)
+    assert 0 < h_bar < h_text < h_both
+    assert compute_status_bar_height(opts_manual) == 30
+
+    # Non-additive max(margin, bar_height) avoids reserving extra dead whitespace.
+    assert effective_page_margins(8, 8, 8, 8, opts_text_only) == (8, 8, 8, h_text)
+    assert effective_page_margins(8, 8, 8, 32, opts_text_only) == (8, 8, 8, 32)
+    top_opts = PipelineOptions(**{**opts_text_only.__dict__, "progress_position": "top"})
+    assert effective_page_margins(8, 8, 8, 8, top_opts) == (8, h_text, 8, 8)
+
+    # Compact Auto text-only strip must draw visible ink without clipping.
+    base = Image.new("L", (400, 120), 255)
+    drawn = draw_status_bar(base, 0, 10, [ChapterSpan("Ch1", 0, 9)], opts_text_only)
+    strip = drawn.crop((0, 120 - h_text, 400, 120))
+    assert 0 in strip.tobytes()
+    # Bottom edge padding leaves clean white row at bottom pixel.
+    assert all(drawn.getpixel((x, 119)) == 255 for x in range(400))
+
+    # Compact Auto bar-only strip must draw track and stay within reserved height.
+    drawn_bar = draw_status_bar(
+        base, 2, 10, [ChapterSpan("Ch1", 0, 4), ChapterSpan("Ch2", 5, 9)], opts_bar_only
+    )
+    assert 0 in drawn_bar.crop((0, 120 - h_bar, 400, 120)).tobytes()
+    assert 0 not in drawn_bar.crop((0, 0, 400, 120 - h_bar)).tobytes()
+

@@ -59,7 +59,7 @@ from .global_settings import (
 from .image_pipeline import (
     ChapterSpan,
     PipelineOptions,
-    any_status_enabled,
+    effective_page_margins,
     prepare_cover_image,
     process_page_image,
 )
@@ -232,7 +232,7 @@ def build_plugin_widget_class() -> type:
         def __init__(self, parent: Any = None) -> None:
             super().__init__(parent)
             self._pixmap: Any = None
-            self._fit_mode = True
+            self._fit_mode = False
             self._status_text = "Preview loading..."
             self.setMinimumSize(260, 360)
             self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
@@ -242,7 +242,7 @@ def build_plugin_widget_class() -> type:
             self._status_text = ""
             if not self._fit_mode and pixmap is not None:
                 dpr = self.devicePixelRatioF() or 1.0
-                self.setMinimumSize(int(pixmap.width() / dpr), int(pixmap.height() / dpr))
+                self.setMinimumSize(int(pixmap.width() / dpr) + 4, int(pixmap.height() / dpr) + 4)
             else:
                 self.setMinimumSize(260, 360)
             self.update()
@@ -283,8 +283,8 @@ def build_plugin_widget_class() -> type:
                 dpr = self.devicePixelRatioF() or 1.0
                 target_w = int(self._pixmap.width() / dpr)
                 target_h = int(self._pixmap.height() / dpr)
-                x = max(0, (self.width() - target_w) // 2)
-                y = max(0, (self.height() - target_h) // 2)
+                x = max(2, (self.width() - target_w) // 2)
+                y = max(2, (self.height() - target_h) // 2)
                 self._pixmap.setDevicePixelRatio(dpr)
                 painter.drawPixmap(x, y, self._pixmap)
                 painter.drawRect(x - 1, y - 1, target_w + 1, target_h + 1)
@@ -325,6 +325,8 @@ def build_plugin_widget_class() -> type:
             self._book_footnote_stats_loaded = False
             self._book_footnote_stats: FootnoteStats | None = None
             self._active_preview_stats: FootnoteStats | None = None
+            self._cached_fn_pages_key: tuple[Any, ...] | None = None
+            self._cached_fn_pages: list[int] = []
 
             Widget.__init__(self, parent, list(ALL_XTC_OPTIONS))
             self.initialize_options(get_option, get_help, db, book_id)
@@ -466,10 +468,17 @@ def build_plugin_widget_class() -> type:
             self.opt_xtc_hyphenation.addItems(list(HYPHENATION_MODES))
             layout_form.addRow("Hyphenation:", self.opt_xtc_hyphenation)
 
+            footnote_row = QHBoxLayout()
             self.opt_xtc_footnote_mode = QComboBox()
             for mode_key, mode_label in FOOTNOTE_MODE_LABELS.items():
                 self.opt_xtc_footnote_mode.addItem(mode_label, mode_key)
-            layout_form.addRow("Footnotes:", self.opt_xtc_footnote_mode)
+            self.btn_jump_footnote = QPushButton("Jump to example")
+            self.btn_jump_footnote.setEnabled(False)
+            self.btn_jump_footnote.setToolTip("No footnotes detected in the current preview source")
+            self.btn_jump_footnote.clicked.connect(self._jump_to_footnote_example)
+            footnote_row.addWidget(self.opt_xtc_footnote_mode, stretch=1)
+            footnote_row.addWidget(self.btn_jump_footnote)
+            layout_form.addRow("Footnotes:", footnote_row)
 
             self.lbl_footnote_warning = QLabel()
             self.lbl_footnote_warning.setWordWrap(True)
@@ -538,7 +547,8 @@ def build_plugin_widget_class() -> type:
             self.opt_xtc_progress_position.addItems(list(PROGRESS_POSITIONS))
             prog_form.addRow("Position:", self.opt_xtc_progress_position)
             self.opt_xtc_progress_height = QSpinBox()
-            self.opt_xtc_progress_height.setRange(16, 48)
+            self.opt_xtc_progress_height.setRange(0, 48)
+            self.opt_xtc_progress_height.setSpecialValueText("Auto")
             self.opt_xtc_progress_height.setSuffix(" px")
             prog_form.addRow("Bar Height:", self.opt_xtc_progress_height)
             self.opt_xtc_progress_font_size = QSpinBox()
@@ -610,7 +620,7 @@ def build_plugin_widget_class() -> type:
             top_bar.addWidget(self.preview_view_mode)
 
             self.preview_scale = QComboBox()
-            self.preview_scale.addItems(["Fit", "1:1"])
+            self.preview_scale.addItems(["1:1", "Fit"])
             self.preview_scale.currentIndexChanged.connect(self._on_scale_changed)
             top_bar.addWidget(self.preview_scale)
             right_layout.addLayout(top_bar)
@@ -735,6 +745,7 @@ def build_plugin_widget_class() -> type:
                 clean_css_enabled=clean_css,
                 strip_cover_spine=False,
                 footnote_mode=footnote_mode,
+                mark_footnote_refs=True,
             )
             self._processed_preview_cache[cache_key] = out_path
             self._footnote_stats_cache[source_key] = stats
@@ -770,15 +781,18 @@ def build_plugin_widget_class() -> type:
                 m_top = int(recs["xtc_margin_top"])
                 m_right = int(recs["xtc_margin_right"])
                 m_bottom = int(recs["xtc_margin_bottom"])
-                if (
-                    bool(recs["xtc_show_page_number"])
-                    or bool(recs["xtc_show_chapter_progress"])
-                    or bool(recs["xtc_show_progress_bar"])
-                ):
-                    if str(recs["xtc_progress_position"]) == "top":
-                        m_top += int(recs["xtc_progress_height"])
-                    else:
-                        m_bottom += int(recs["xtc_progress_height"])
+                status_opts = PipelineOptions(
+                    show_page_number=bool(recs["xtc_show_page_number"]),
+                    show_chapter_progress=bool(recs["xtc_show_chapter_progress"]),
+                    show_progress_bar=bool(recs["xtc_show_progress_bar"]),
+                    progress_bar_ticks=bool(recs["xtc_progress_bar_ticks"]),
+                    progress_position=str(recs["xtc_progress_position"]),
+                    progress_height=int(recs["xtc_progress_height"]),
+                    progress_font_size=int(recs["xtc_progress_font_size"]),
+                )
+                m_left, m_top, m_right, m_bottom = effective_page_margins(
+                    m_left, m_top, m_right, m_bottom, status_opts
+                )
 
                 msg = build_footnote_warning(
                     stats,
@@ -857,7 +871,60 @@ def build_plugin_widget_class() -> type:
         def _on_source_changed(self) -> None:
             self._loaded_source_key = None
             self._cached_gray_key = None
+            self._cached_fn_pages_key = None
+            self._cached_fn_pages = []
+            self._active_preview_stats = None
             self._current_page = 0
+            self._update_jump_footnote_button()
+            self._refresh_preview()
+
+        def _update_jump_footnote_button(self) -> None:
+            stats = self._active_preview_stats
+            has_notes = bool(stats is not None and stats.count > 0 and self._doc_pages > 0)
+            self.btn_jump_footnote.setEnabled(has_notes)
+            if has_notes and stats is not None:
+                self.btn_jump_footnote.setToolTip(
+                    f"Jump to next page with a footnote ({stats.count} detected; "
+                    "click repeatedly to cycle)"
+                )
+            else:
+                self.btn_jump_footnote.setToolTip(
+                    "No footnotes detected in the current preview source"
+                )
+
+        def _jump_to_footnote_example(self) -> None:
+            if self._preview_closed:
+                return
+            if self.preview_view_mode.currentText() == "Cover":
+                self.preview_view_mode.blockSignals(True)
+                self.preview_view_mode.setCurrentText("Text")
+                self.preview_view_mode.blockSignals(False)
+                self._refresh_preview()
+            if self._session is None or self._last_layout_key is None or self._doc_pages <= 0:
+                self._refresh_preview()
+            if self._session is None or self._last_layout_key is None or self._doc_pages <= 0:
+                return
+
+            if self._cached_fn_pages_key != self._last_layout_key:
+                try:
+                    pages = self._session.find_pages_by_class(
+                        ("xtc-fn-ref", "xtc-fn-inline", "xtc-fn-mark", "xtc-fn-block")
+                    )
+                except Exception:
+                    pages = []
+                self._cached_fn_pages = sorted(
+                    {int(p) for p in pages if 0 <= int(p) < self._doc_pages}
+                )
+                self._cached_fn_pages_key = self._last_layout_key
+
+            if not self._cached_fn_pages:
+                self.btn_jump_footnote.setToolTip("No footnote markers located on rendered pages")
+                return
+
+            next_pages = [p for p in self._cached_fn_pages if p > self._current_page]
+            target = next_pages[0] if next_pages else self._cached_fn_pages[0]
+            self._current_page = target
+            self._cached_gray_key = None
             self._refresh_preview()
 
         def _on_scale_changed(self) -> None:
@@ -996,11 +1063,9 @@ def build_plugin_widget_class() -> type:
                 m_top = int(recs["xtc_margin_top"])
                 m_right = int(recs["xtc_margin_right"])
                 m_bottom = int(recs["xtc_margin_bottom"])
-                if any_status_enabled(pipe_opts):
-                    if pipe_opts.progress_position == "top":
-                        m_top += pipe_opts.progress_height
-                    else:
-                        m_bottom += pipe_opts.progress_height
+                m_left, m_top, m_right, m_bottom = effective_page_margins(
+                    m_left, m_top, m_right, m_bottom, pipe_opts
+                )
 
                 footnote_mode = normalize_footnote_mode(recs.get("xtc_footnote_mode"))
                 clean_css = bool(recs["xtc_clean_epub_css"])
@@ -1059,6 +1124,8 @@ def build_plugin_widget_class() -> type:
                     self._loaded_source_key = effective_source_key
                     self._last_layout_key = layout_key
                     self._cached_gray_key = None
+                    self._cached_fn_pages_key = None
+                    self._cached_fn_pages = []
                     self._doc_pages = int(res.get("pageCount", 0))
                     self._toc_entries = list(res.get("toc") or [])
                     self._update_chapter_combo()
@@ -1066,9 +1133,13 @@ def build_plugin_widget_class() -> type:
                     res = self._session.apply_settings(cre_settings)
                     self._last_layout_key = layout_key
                     self._cached_gray_key = None
+                    self._cached_fn_pages_key = None
+                    self._cached_fn_pages = []
                     self._doc_pages = int(res.get("pageCount", 0))
                     self._toc_entries = list(res.get("toc") or [])
                     self._update_chapter_combo()
+
+                self._update_jump_footnote_button()
 
                 if self._doc_pages <= 0:
                     self.preview_canvas.set_pixmap(None)
@@ -1096,6 +1167,7 @@ def build_plugin_widget_class() -> type:
                 self.btn_prev.setEnabled(self._current_page > 0)
                 self.btn_next.setEnabled(self._current_page < self._doc_pages - 1)
             except Exception as exc:
+                self._update_jump_footnote_button()
                 self.preview_canvas.set_pixmap(None)
                 self.preview_canvas.set_status(f"Preview error:\n{exc}")
 
