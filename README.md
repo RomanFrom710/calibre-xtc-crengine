@@ -2,6 +2,8 @@
 
 A Calibre plugin that converts ebooks to XTC (1-bit) and XTCH (2-bit grayscale) for Xteink X3 and X4 e-readers. Pages are rendered by crengine-ng compiled to WebAssembly inside Calibre's built-in Qt WebEngine, so the same zip works on Windows, macOS, and Linux with no native binaries to install.
 
+![Calibre XTC Output settings and 1:1 live preview with footnotes](docs/images/preview-gui.png)
+
 ## Install
 
 ### Quick install (recommended)
@@ -30,9 +32,9 @@ calibre-customize -a calibre-xtc-crengine.zip
 - One XTC output format with a mode switch between 1-bit XTC and 2-bit grayscale XTCH (4 levels), following the crengine-ng v0x0100 format with 1-based chapter ranges.
 - Presets for Xteink X3 (528x792), Xteink X4 (480x800), and custom sizes from 64 to 4096 px, in portrait or landscape orientations.
 - crengine-ng layout controls: five built-in Latin/Cyrillic fonts (Literata, Source Serif 4, Bitter Pro, IBM Plex Sans, DejaVu Serif) pinned at the top of the selector, plus installed system fonts and custom TTF/OTF/TTC files, size, weight, gamma, line spacing, margins, alignment, and TeX hyphenation dictionaries (Russian, English US/GB, Russian+English, Ukrainian, German, French, Spanish, Polish, Italian).
-- Footnote placement: bottom of page, inline in brackets, block after paragraph, or off (end of book), with automatic warning in the conversion window if the longest footnote may overflow a bottom-of-page layout.
-- Dithering options, dark mode (including the status bar), cover as the first page, optional CSS cleanup, and a configurable progress bar with chapter ticks.
-- Split conversion window with grouped settings on the left and a live preview on the right (Fit or 1:1 zoom, page and chapter navigation, cover/text toggle, sample text or current book).
+- Footnote placement: bottom of page, inline in brackets, block after paragraph, or off (end of book), with automatic endnote detection, TOC cleanup, a Jump to example preview button, and a warning if the longest footnote may overflow a bottom-of-page layout.
+- Dithering options (with hover descriptions), dark mode (including the status bar), cover as the first page, optional CSS cleanup, and a configurable progress bar with Auto height and chapter ticks.
+- Split conversion window with grouped settings on the left and a live preview on the right (1:1 or Fit zoom, page and chapter navigation, cover/text toggle, and sample text or Current Book — live book preview requires the book to have an EPUB format in Calibre, while conversion itself works from any Calibre input format).
 - Save current settings as global defaults for all books right from the conversion dialog (debug options excluded), plus options to ignore or clear old per-book XTC overrides.
 
 ## Usage
@@ -41,7 +43,7 @@ calibre-customize -a calibre-xtc-crengine.zip
 
 1. Select a book and click Convert books.
 2. Set Output format to XTC (top right).
-3. Open XTC Output on the left sidebar to adjust layout, pick xtc or xtch mode, and check the live preview.
+3. Open XTC Output on the left sidebar to adjust layout, pick xtc or xtch mode, and check the live preview. Live preview of the current book requires an EPUB format; otherwise it falls back to the built-in sample text, though conversion still supports any format.
 4. Click Save current settings as global defaults if you want the same setup for future conversions.
 
 ### Command line
