@@ -70,3 +70,11 @@ def test_plugin_zip_layout_and_index_metadata(tmp_path: Path) -> None:
             "minimum_calibre_version",
         ):
             assert attr in assigned_attrs, f"Missing required metadata attribute {attr!r}"
+
+        font_entries = sorted(
+            name
+            for name in names
+            if name.startswith("resources/fonts/") and name.lower().endswith(".ttf")
+        )
+        assert len(font_entries) == 20, f"Expected 20 bundled TTFs, found {len(font_entries)}"
+        assert "resources/fonts/LICENSES.txt" in names

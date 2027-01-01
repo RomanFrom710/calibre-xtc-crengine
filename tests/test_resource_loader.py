@@ -34,7 +34,22 @@ def test_resource_loader_directory_mode() -> None:
     assert "hyph-en-us.pattern" in hyph
 
     fonts = list_resources("fonts", (".ttf", ".otf"))
-    assert "DejaVuSerif.ttf" in fonts
+    assert len(fonts) == 20
+    for expected in (
+        "Literata-Regular.ttf",
+        "Literata-Italic.ttf",
+        "SourceSerif4-Regular.ttf",
+        "SourceSerif4-BoldIt.ttf",
+        "Bitter-Regular.ttf",
+        "Bitter-BoldItalic.ttf",
+        "IBMPlexSans-Regular.ttf",
+        "IBMPlexSans-Italic.ttf",
+        "DejaVuSerif.ttf",
+        "DejaVuSerif-Italic.ttf",
+        "DejaVuSerif-BoldItalic.ttf",
+    ):
+        assert expected in fonts
+    assert "LICENSES.txt" not in fonts
 
     sample = materialize_resource("sample/sample.epub")
     assert sample.is_file()

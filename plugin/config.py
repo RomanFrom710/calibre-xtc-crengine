@@ -19,10 +19,13 @@ from typing import Any
 from PIL import Image
 
 from .constants import (
+    BUNDLED_FONT_SUFFIX,
     COVER_FIT_MODES,
+    DEFAULT_FONT_FAMILY,
     DEFAULT_FOOTNOTE_MODE,
     DEVICE_PRESETS,
     DITHER_MODES,
+    FALLBACK_FONT_FAMILY,
     FOOTNOTE_MODE_LABELS,
     HYPHENATION_MODES,
     ORIENTATIONS,
@@ -34,7 +37,11 @@ from .constants import (
     resolve_device_dimensions,
 )
 from .epub_packager import postprocess_epub_zip_with_stats
-from .font_manager import list_system_font_families, resolve_font_selection
+from .font_manager import (
+    list_font_family_choices,
+    normalize_font_family_name,
+    resolve_font_selection,
+)
 from .footnotes import (
     FootnoteStats,
     analyze_epub_footnotes,
@@ -389,7 +396,13 @@ def build_plugin_widget_class() -> type:
             font_form = QFormLayout(font_group)
             self.opt_xtc_font_family = QComboBox()
             self.opt_xtc_font_family.setEditable(True)
-            self.opt_xtc_font_family.addItems(list_system_font_families())
+            bundled_fonts, system_fonts = list_font_family_choices()
+            for family in bundled_fonts:
+                self.opt_xtc_font_family.addItem(f"{family}{BUNDLED_FONT_SUFFIX}", family)
+            if system_fonts:
+                self.opt_xtc_font_family.insertSeparator(self.opt_xtc_font_family.count())
+                for family in system_fonts:
+                    self.opt_xtc_font_family.addItem(family, family)
             font_form.addRow("Font Family:", self.opt_xtc_font_family)
 
             font_file_row = QHBoxLayout()
@@ -637,11 +650,28 @@ def build_plugin_widget_class() -> type:
                 if idx >= 0:
                     g.setCurrentIndex(idx)
                 return True
+            if g is self.opt_xtc_font_family:
+                target = normalize_font_family_name(val) or DEFAULT_FONT_FAMILY
+                for idx in range(g.count()):
+                    data = g.itemData(idx)
+                    if isinstance(data, str) and data.lower() == target.lower():
+                        g.setCurrentIndex(idx)
+                        return True
+                g.setEditText(target)
+                return True
             return False
 
         def get_value_handler(self, g: Any) -> Any:
             if g is self.opt_xtc_footnote_mode:
                 return str(g.currentData() or DEFAULT_FOOTNOTE_MODE)
+            if g is self.opt_xtc_font_family:
+                text = g.currentText().strip()
+                idx = g.currentIndex()
+                if idx >= 0 and g.itemText(idx) == text:
+                    data = g.itemData(idx)
+                    if isinstance(data, str) and data:
+                        return data
+                return normalize_font_family_name(text) or DEFAULT_FONT_FAMILY
             return "this is a dummy return value, xcswx1avcx4x"
 
         def _init_preview_timer(self) -> None:
@@ -944,9 +974,7 @@ def build_plugin_widget_class() -> type:
                 font_key = f"{font_face}:{','.join(e.filename for e in font_entries)}"
                 if font_key != self._loaded_font_key:
                     for entry in font_entries:
-                        if entry.path.parent.name == "fonts" and entry.filename.startswith(
-                            "DejaVu"
-                        ):
+                        if entry.preloaded:
                             continue
                         self._session.register_font(entry.path, filename=entry.filename)
                     self._loaded_font_key = font_key
@@ -980,7 +1008,7 @@ def build_plugin_widget_class() -> type:
                         "bottom": m_bottom,
                     },
                     "fontFace": font_face,
-                    "fallbackFonts": "DejaVu Serif",
+                    "fallbackFonts": FALLBACK_FONT_FAMILY,
                     "fontSize": int(recs["xtc_font_size"]),
                     "fontWeight": int(recs["xtc_font_weight"]),
                     "fontGamma": float(recs["xtc_font_gamma"]),

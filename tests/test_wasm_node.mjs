@@ -117,7 +117,7 @@ function buildTestEpub(lang = "ru") {
 <head><title>Глава первая</title></head>
 <body>
   <h1>Глава первая</h1>
-  <p>${ruParagraph.repeat(5)}<a epub:type="noteref" href="#fn1">1</a></p>
+  <p><b>Жирный</b>, <i>курсив</i>, <b><i>жирный курсив</i></b>. ${ruParagraph.repeat(5)}<a epub:type="noteref" href="#fn1">1</a></p>
   <p>${ruParagraph.repeat(4)}</p>
   <aside id="fn1" epub:type="footnote"><p>Примечание 1: пример сноски внизу страницы с дополнительным пояснением.</p></aside>
 </body>
@@ -229,9 +229,15 @@ async function main() {
   const CREngineNG = require(path.join(RES_DIR, "wasm", "crengine.js"));
   const mod = await CREngineNG();
 
-  // Register fallback fonts
-  for (const fontFile of ["DejaVuSerif.ttf", "DejaVuSerif-Bold.ttf"]) {
-    const fontData = fs.readFileSync(path.join(RES_DIR, "fonts", fontFile));
+  // Register all bundled fonts
+  const fontsDir = path.join(RES_DIR, "fonts");
+  const fontFiles = fs
+    .readdirSync(fontsDir)
+    .filter((f) => /\.(ttf|otf|ttc)$/i.test(f))
+    .sort();
+  assert.ok(fontFiles.length >= 20, `Expected >=20 bundled font files, got ${fontFiles.length}`);
+  for (const fontFile of fontFiles) {
+    const fontData = fs.readFileSync(path.join(fontsDir, fontFile));
     const ptr = copyIntoWasm(mod, fontData);
     try {
       const ok = mod.registerFontFromMemory(ptr, fontData.length, fontFile);
@@ -241,7 +247,16 @@ async function main() {
     }
   }
   const faces = mod.listFontFaces();
-  assert.ok(faces.some((f) => f.includes("DejaVu Serif")), `Unexpected faces: ${faces}`);
+  const expectedFaces = [
+    "Literata",
+    "Source Serif 4",
+    "Bitter Pro",
+    "IBM Plex Sans",
+    "DejaVu Serif",
+  ];
+  for (const expectedFace of expectedFaces) {
+    assert.ok(faces.includes(expectedFace), `Missing face ${expectedFace} in ${faces}`);
+  }
 
   // Register hyphenation patterns
   const hyphDir = path.join(RES_DIR, "hyph");
@@ -428,6 +443,21 @@ async function main() {
   const gHigh = frameStats(copyFrame(renderer, 0));
   assert.notEqual(Math.round(gLow.mean * 100), Math.round(gHigh.mean * 100), "Gamma should affect ink density");
   renderer.setFontGamma(1.0);
+
+  // Verify all 5 bundled font families render non-empty distinct Russian pages
+  const familyFrames = [];
+  for (const face of expectedFaces) {
+    renderer.setFontFace(face);
+    renderer.relayout();
+    const f = copyFrame(renderer, 0);
+    const fsStats = frameStats(f);
+    assert.ok(fsStats.darkCount > 1000, `Expected visible ink for ${face}, got ${fsStats.darkCount}`);
+    for (const prev of familyFrames) {
+      assert.equal(bufferEqual(prev.buf, f), false, `Expected ${face} to differ from ${prev.face}`);
+    }
+    familyFrames.push({ face, buf: f });
+  }
+  renderer.setFontFace("DejaVu Serif");
 
   // Verify landscape viewport renders single page (800x480)
   renderer.setSize(800, 480);

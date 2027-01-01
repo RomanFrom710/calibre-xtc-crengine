@@ -29,7 +29,7 @@ calibre-customize -a calibre-xtc-crengine.zip
 
 - One XTC output format with a mode switch between 1-bit XTC and 2-bit grayscale XTCH (4 levels), following the crengine-ng v0x0100 format with 1-based chapter ranges.
 - Presets for Xteink X3 (528x792), Xteink X4 (480x800), and custom sizes from 64 to 4096 px, in portrait or landscape orientations.
-- crengine-ng layout controls: system fonts or custom TTF/OTF/TTC files (with bundled DejaVu Serif fallback), size, weight, gamma, line spacing, margins, alignment, and TeX hyphenation dictionaries (Russian, English US/GB, Russian+English, Ukrainian, German, French, Spanish, Polish, Italian).
+- crengine-ng layout controls: five built-in Latin/Cyrillic fonts (Literata, Source Serif 4, Bitter Pro, IBM Plex Sans, DejaVu Serif) pinned at the top of the selector, plus installed system fonts and custom TTF/OTF/TTC files, size, weight, gamma, line spacing, margins, alignment, and TeX hyphenation dictionaries (Russian, English US/GB, Russian+English, Ukrainian, German, French, Spanish, Polish, Italian).
 - Footnote placement: bottom of page, inline in brackets, block after paragraph, or off (end of book), with automatic warning in the conversion window if the longest footnote may overflow a bottom-of-page layout.
 - Dithering options, dark mode (including the status bar), cover as the first page, optional CSS cleanup, and a configurable progress bar with chapter ticks.
 - Split conversion window with grouped settings on the left and a live preview on the right (Fit or 1:1 zoom, page and chapter navigation, cover/text toggle, sample text or current book).

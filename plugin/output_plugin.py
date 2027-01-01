@@ -20,6 +20,7 @@ from .constants import (
     DEFAULT_DEVICE,
     DEFAULT_DITHER_MODE,
     DEFAULT_DITHER_STRENGTH,
+    DEFAULT_FONT_FAMILY,
     DEFAULT_FONT_GAMMA,
     DEFAULT_FONT_SIZE,
     DEFAULT_FONT_WEIGHT,
@@ -102,8 +103,8 @@ class XTCOutputPlugin(OutputFormatPlugin):
         ),
         OptionRecommendation(
             name="xtc_font_family",
-            recommended_value="DejaVu Serif",
-            help="Font family name discovered from system fonts.",
+            recommended_value=DEFAULT_FONT_FAMILY,
+            help="Font family name (built-in e-ink fonts or installed system fonts).",
         ),
         OptionRecommendation(
             name="xtc_custom_font_path",

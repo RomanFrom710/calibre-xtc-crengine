@@ -40,6 +40,7 @@ from .constants import (
     DEFAULT_SHOW_PROGRESS_BAR,
     DEFAULT_TEXT_ALIGN,
     DEFAULT_WIDTH,
+    FALLBACK_FONT_FAMILY,
     normalize_footnote_mode,
     resolve_device_dimensions,
 )
@@ -102,7 +103,7 @@ def build_crengine_settings(
             "bottom": m_bottom,
         },
         "fontFace": font_face,
-        "fallbackFonts": "DejaVu Serif",
+        "fallbackFonts": FALLBACK_FONT_FAMILY,
         "fontSize": int(_opt(opts, "xtc_font_size", DEFAULT_FONT_SIZE)),
         "fontWeight": int(_opt(opts, "xtc_font_weight", DEFAULT_FONT_WEIGHT)),
         "fontGamma": float(_opt(opts, "xtc_font_gamma", DEFAULT_FONT_GAMMA)),
@@ -264,8 +265,8 @@ class XTCConverter:
             progress(0.12, "Initializing CREngine WASM")
             with CrengineWasmSession(log=log) as session:
                 for entry in font_entries:
-                    # Skip bundled DejaVu fonts already pre-registered on bridge startup.
-                    if entry.path.parent.name == "fonts" and entry.filename.startswith("DejaVu"):
+                    # Skip bundled fonts already pre-registered on bridge startup.
+                    if entry.preloaded:
                         continue
                     try:
                         session.register_font(entry.path, filename=entry.filename)

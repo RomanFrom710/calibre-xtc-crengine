@@ -25,7 +25,13 @@ official `crengine-ng` documentation/source and the open-source CrossPoint Reade
 | **libpng** *(static in WASM)* | `1.6.44` | http://www.libpng.org/pub/png/ | libpng | PNG decoding |
 | **libjpeg-turbo** *(static in WASM)* | `3.0.4` | https://github.com/libjpeg-turbo/libjpeg-turbo | IJG / BSD-3-Clause / zlib | JPEG decoding |
 | **NanoSVG** *(bundled in crengine-ng)* | `0.9.15` tree | https://github.com/memononen/nanosvg | zlib | Basic SVG image decoding |
-| **DejaVu Serif** *(bundled fallback font)* | System TrueType (`DejaVuSerif.ttf`, `DejaVuSerif-Bold.ttf`) | https://dejavu-fonts.github.io/ | Bitstream Vera / Arev | Bundled fallback font with Latin + Cyrillic coverage |
+| **Literata** *(bundled default font)* | `Literata-{Regular,Bold,Italic,BoldItalic}.ttf` (`main`) | https://github.com/googlefonts/literata | SIL OFL 1.1 | Bundled e-ink serif font (Latin + Cyrillic) |
+| **Source Serif 4** *(bundled font)* | `SourceSerif4-{Regular,Bold,It,BoldIt}.ttf` (`release`) | https://github.com/adobe-fonts/source-serif | SIL OFL 1.1 | Bundled book serif font (Latin + Cyrillic) |
+| **Bitter Pro** *(bundled font)* | `Bitter-{Regular,Bold,Italic,BoldItalic}.ttf` (`v1.010`) | https://github.com/solmatas/BitterPro | SIL OFL 1.1 (RFN: "Bitter Pro") | Bundled slab-serif screen font (Latin + Cyrillic) |
+| **IBM Plex Sans** *(bundled font)* | `IBMPlexSans-{Regular,Bold,Italic,BoldItalic}.ttf` (`master`) | https://github.com/IBM/plex | SIL OFL 1.1 (RFN: "Plex") | Bundled sans-serif font (Latin + Cyrillic) |
+| **DejaVu Serif** *(bundled fallback font)* | `2.37` (`DejaVuSerif{,-Bold,-Italic,-BoldItalic}.ttf`) | https://github.com/dejavu-fonts/dejavu-fonts | Bitstream Vera / Arev | Bundled fallback font with broad Unicode coverage (Latin + Cyrillic) |
+
+Full font license texts and copyright notices are bundled in `plugin/resources/fonts/LICENSES.txt`.
 
 ## Reference Specifications (Non-Code)
 

@@ -102,6 +102,18 @@ DEFAULT_HEIGHT = 800
 DEFAULT_OUTPUT_MODE = "xtc"
 DEFAULT_ORIENTATION = "portrait"
 
+# Curated fonts bundled in resources/fonts/ (exact CREngine face names).
+BUNDLED_FONT_FAMILIES: tuple[str, ...] = (
+    "Literata",
+    "Source Serif 4",
+    "Bitter Pro",
+    "IBM Plex Sans",
+    "DejaVu Serif",
+)
+BUNDLED_FONT_SUFFIX = " (Built-in)"
+DEFAULT_FONT_FAMILY = "Literata"
+FALLBACK_FONT_FAMILY = "DejaVu Serif"
+
 DEFAULT_FONT_SIZE = 26
 DEFAULT_FONT_WEIGHT = 400
 DEFAULT_FONT_GAMMA = 1.0
