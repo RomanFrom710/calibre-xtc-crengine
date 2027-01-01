@@ -593,9 +593,13 @@ def build_plugin_widget_class() -> type:
 
             top_bar = QHBoxLayout()
             self.preview_source = QComboBox()
-            self.preview_source.addItem("Sample (RU/EN)", "sample")
             if self.db is not None and self.book_id is not None:
                 self.preview_source.addItem("Current Book", "book")
+            self.preview_source.addItem("Sample (RU/EN)", "sample")
+            if self.db is not None and self.book_id is not None and not self._has_book_epub():
+                sample_idx = self.preview_source.findData("sample")
+                if sample_idx >= 0:
+                    self.preview_source.setCurrentIndex(sample_idx)
             self.preview_source.currentIndexChanged.connect(self._on_source_changed)
             top_bar.addWidget(QLabel("Source:"))
             top_bar.addWidget(self.preview_source)
@@ -875,6 +879,15 @@ def build_plugin_widget_class() -> type:
                     self._current_page = page
                     self._cached_gray_key = None
                     self._refresh_preview()
+
+        def _has_book_epub(self) -> bool:
+            if self.db is None or self.book_id is None:
+                return False
+            try:
+                fmt_path = self.db.new_api.format_abspath(self.book_id, "EPUB")
+                return bool(fmt_path and Path(fmt_path).is_file())
+            except Exception:
+                return False
 
         def _resolve_preview_source(self) -> tuple[str, Path | None, Image.Image | None]:
             source = self.preview_source.currentData()
