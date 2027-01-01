@@ -47,7 +47,6 @@ from .constants import (
     DEFAULT_TEXT_ALIGN,
     DEFAULT_WIDTH,
     DEVICE_PRESETS,
-    DITHER_MODES,
     FOOTNOTE_MODES,
     HYPHENATION_MODES,
     ORIENTATIONS,
@@ -181,12 +180,27 @@ class XTCOutputPlugin(OutputFormatPlugin):
         OptionRecommendation(
             name="xtc_dither_mode",
             recommended_value=DEFAULT_DITHER_MODE,
-            help=f"Dithering mode: {', '.join(DITHER_MODES)}.",
+            help=(
+                "Dithering converts shades of gray into black/white (XTC) or 4-level gray (XTCH) "
+                "dot patterns to preserve gradients in covers, images, and anti-aliased text.\n"
+                "• floyd-steinberg: Smooth error diffusion; best all-round for covers and "
+                "illustrations.\n"
+                "• atkinson: Crisper, higher-contrast diffusion with cleaner whites (classic "
+                "e-ink look).\n"
+                "• ordered: Fast 4x4 Bayer pattern; no random grain, subtle crosshatch texture.\n"
+                "• threshold: Hard cutoff with no dithering; sharpest text, harsher photos.\n"
+                "• crengine-images-only: Hard threshold on text pages (sharpest fonts), "
+                "Floyd-Steinberg on covers."
+            ),
         ),
         OptionRecommendation(
             name="xtc_dither_strength",
             recommended_value=DEFAULT_DITHER_STRENGTH,
-            help="Dithering error-diffusion strength (0.0..1.0).",
+            help=(
+                "How strongly dithering spreads quantization error (0.0 = pure threshold, "
+                "1.0 = full dithering; 0.7 balances crisp text and smooth images). "
+                "Applies to floyd-steinberg, atkinson, and ordered modes."
+            ),
         ),
         OptionRecommendation(
             name="xtc_dark_mode",

@@ -76,6 +76,21 @@ DITHER_MODES: tuple[str, ...] = (
     "threshold",
     "crengine-images-only",
 )
+DITHER_MODE_DESCRIPTIONS: dict[str, str] = {
+    "floyd-steinberg": (
+        "Smooth error diffusion — best all-round balance for covers, illustrations, and text."
+    ),
+    "atkinson": "Crisper, higher-contrast diffusion with cleaner whites (classic e-ink look).",
+    "ordered": (
+        "Fast 4x4 Bayer pattern — no random grain, but shows a subtle crosshatch texture."
+    ),
+    "threshold": (
+        "Hard cutoff without dithering — sharpest text edges, harsher gradients in images."
+    ),
+    "crengine-images-only": (
+        "Hard threshold on text pages (sharpest fonts), Floyd-Steinberg dithering on covers."
+    ),
+}
 PROGRESS_POSITIONS: tuple[str, ...] = ("bottom", "top")
 COVER_FIT_MODES: tuple[str, ...] = ("contain", "cover")
 FOOTNOTE_MODES: tuple[str, ...] = ("bottom", "inline", "after-paragraph", "off")

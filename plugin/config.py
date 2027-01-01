@@ -9,6 +9,7 @@ Layout (inside QSplitter):
 
 from __future__ import annotations
 
+import html
 import shutil
 import tempfile
 import zipfile
@@ -24,6 +25,7 @@ from .constants import (
     DEFAULT_FONT_FAMILY,
     DEFAULT_FOOTNOTE_MODE,
     DEVICE_PRESETS,
+    DITHER_MODE_DESCRIPTIONS,
     DITHER_MODES,
     FALLBACK_FONT_FAMILY,
     FOOTNOTE_MODE_LABELS,
@@ -118,6 +120,7 @@ def _qt_imports() -> dict[str, Any]:
             QCheckBox,
             QComboBox,
             QDoubleSpinBox,
+            QEvent,
             QFileDialog,
             QFormLayout,
             QGridLayout,
@@ -127,6 +130,7 @@ def _qt_imports() -> dict[str, Any]:
             QLabel,
             QLineEdit,
             QMessageBox,
+            QObject,
             QPainter,
             QPixmap,
             QPushButton,
@@ -140,7 +144,7 @@ def _qt_imports() -> dict[str, Any]:
             QWidget,
         )
     except ImportError:
-        from PyQt6.QtCore import Qt, QTimer
+        from PyQt6.QtCore import QEvent, QObject, Qt, QTimer
         from PyQt6.QtGui import QImage, QPainter, QPixmap
         from PyQt6.QtWidgets import (
             QCheckBox,
@@ -166,6 +170,7 @@ def _qt_imports() -> dict[str, Any]:
         "QCheckBox": QCheckBox,
         "QComboBox": QComboBox,
         "QDoubleSpinBox": QDoubleSpinBox,
+        "QEvent": QEvent,
         "QFileDialog": QFileDialog,
         "QFormLayout": QFormLayout,
         "QGridLayout": QGridLayout,
@@ -175,6 +180,7 @@ def _qt_imports() -> dict[str, Any]:
         "QLabel": QLabel,
         "QLineEdit": QLineEdit,
         "QMessageBox": QMessageBox,
+        "QObject": QObject,
         "QPainter": QPainter,
         "QPixmap": QPixmap,
         "QPushButton": QPushButton,
@@ -205,6 +211,7 @@ def build_plugin_widget_class() -> type:
     QCheckBox = qt["QCheckBox"]
     QComboBox = qt["QComboBox"]
     QDoubleSpinBox = qt["QDoubleSpinBox"]
+    QEvent = qt["QEvent"]
     QFileDialog = qt["QFileDialog"]
     QFormLayout = qt["QFormLayout"]
     QGridLayout = qt["QGridLayout"]
@@ -214,6 +221,7 @@ def build_plugin_widget_class() -> type:
     QLabel = qt["QLabel"]
     QLineEdit = qt["QLineEdit"]
     QMessageBox = qt["QMessageBox"]
+    QObject = qt["QObject"]
     QPainter = qt["QPainter"]
     QPixmap = qt["QPixmap"]
     QPushButton = qt["QPushButton"]
@@ -225,6 +233,15 @@ def build_plugin_widget_class() -> type:
     QTimer = qt["QTimer"]
     QVBoxLayout = qt["QVBoxLayout"]
     QWidget = qt["QWidget"]
+
+    class _NoWheelEventFilter(QObject):
+        """Ignore wheel/trackpad scroll on inputs so scrolling never alters values."""
+
+        def eventFilter(self, obj: Any, event: Any) -> bool:  # noqa: N802
+            if event.type() == QEvent.Type.Wheel:
+                event.ignore()
+                return True
+            return False
 
     class PreviewCanvas(QWidget):
         """Crisp device-aspect canvas supporting Fit and 1:1 pixel-perfect modes."""
@@ -501,14 +518,22 @@ def build_plugin_widget_class() -> type:
             img_group = QGroupBox("Rendering && Dark Mode")
             img_form = QFormLayout(img_group)
             self.opt_xtc_dither_mode = QComboBox()
-            self.opt_xtc_dither_mode.addItems(list(DITHER_MODES))
-            img_form.addRow("Dithering:", self.opt_xtc_dither_mode)
+            for idx, mode in enumerate(DITHER_MODES):
+                self.opt_xtc_dither_mode.addItem(mode)
+                desc = DITHER_MODE_DESCRIPTIONS.get(mode, "")
+                if desc:
+                    self.opt_xtc_dither_mode.setItemData(idx, desc, Qt.ItemDataRole.ToolTipRole)
+            lbl_dither = QLabel("Dithering:")
+            lbl_dither.setBuddy(self.opt_xtc_dither_mode)
+            img_form.addRow(lbl_dither, self.opt_xtc_dither_mode)
 
             self.opt_xtc_dither_strength = QDoubleSpinBox()
             self.opt_xtc_dither_strength.setRange(0.0, 1.0)
             self.opt_xtc_dither_strength.setSingleStep(0.1)
             self.opt_xtc_dither_strength.setDecimals(2)
-            img_form.addRow("Dither Strength:", self.opt_xtc_dither_strength)
+            lbl_dither_str = QLabel("Dither Strength:")
+            lbl_dither_str.setBuddy(self.opt_xtc_dither_strength)
+            img_form.addRow(lbl_dither_str, self.opt_xtc_dither_strength)
 
             self.opt_xtc_dark_mode = QCheckBox("Dark mode (invert page and status bar)")
             img_form.addRow(self.opt_xtc_dark_mode)
@@ -646,6 +671,8 @@ def build_plugin_widget_class() -> type:
                 QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
             )
             self.chapter_combo.setMinimumContentsLength(10)
+            if hasattr(self.chapter_combo, "setPlaceholderText"):
+                self.chapter_combo.setPlaceholderText("Front matter")
             self.chapter_combo.currentIndexChanged.connect(self._on_chapter_selected)
             nav_bar.addWidget(self.btn_prev)
             nav_bar.addWidget(self.lbl_page)
@@ -656,6 +683,12 @@ def build_plugin_widget_class() -> type:
             splitter.setStretchFactor(0, 0)
             splitter.setStretchFactor(1, 1)
             splitter.setSizes([430, 520])
+
+            # Prevent accidental mouse-wheel / trackpad value changes while scrolling.
+            self._no_wheel_filter = _NoWheelEventFilter(self)
+            for ctrl in widget.findChildren((QComboBox, QSpinBox, QDoubleSpinBox)):
+                ctrl.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+                ctrl.installEventFilter(self._no_wheel_filter)
 
         def set_value_handler(self, g: Any, val: Any) -> bool:
             if g is self.opt_xtc_footnote_mode:
@@ -687,6 +720,17 @@ def build_plugin_widget_class() -> type:
                         return data
                 return normalize_font_family_name(text) or DEFAULT_FONT_FAMILY
             return "this is a dummy return value, xcswx1avcx4x"
+
+        def setup_help_handler(self, g: Any, help: str) -> bool:  # noqa: A002
+            if g in (self.opt_xtc_dither_mode, self.opt_xtc_dither_strength):
+                g._help = help
+                self.setup_widget_help(g)
+                body = "<br>".join(html.escape(line) for line in help.splitlines())
+                htext = f"<div>{body}</div>"
+                g.setToolTip(htext)
+                g.setWhatsThis(htext)
+                return True
+            return False
 
         def _init_preview_timer(self) -> None:
             self._debounce_timer = QTimer(self)
@@ -1166,10 +1210,24 @@ def build_plugin_widget_class() -> type:
                 self.lbl_page.setText(f"Page {self._current_page + 1} / {self._doc_pages}")
                 self.btn_prev.setEnabled(self._current_page > 0)
                 self.btn_next.setEnabled(self._current_page < self._doc_pages - 1)
+                self._sync_chapter_combo_to_page()
             except Exception as exc:
                 self._update_jump_footnote_button()
                 self.preview_canvas.set_pixmap(None)
                 self.preview_canvas.set_status(f"Preview error:\n{exc}")
+
+        def _sync_chapter_combo_to_page(self) -> None:
+            best_idx = -1
+            best_page = -1
+            for idx, ch in enumerate(self._toc_entries):
+                ch_page = int(ch.get("page", 0))
+                if ch_page <= self._current_page and ch_page >= best_page:
+                    best_page = ch_page
+                    best_idx = idx
+            if self.chapter_combo.currentIndex() != best_idx:
+                self.chapter_combo.blockSignals(True)
+                self.chapter_combo.setCurrentIndex(best_idx)
+                self.chapter_combo.blockSignals(False)
 
         def _update_chapter_combo(self) -> None:
             self.chapter_combo.blockSignals(True)
@@ -1179,6 +1237,7 @@ def build_plugin_widget_class() -> type:
                 page = int(ch.get("page", 0)) + 1
                 self.chapter_combo.addItem(f"{title} (p.{page})")
             self.chapter_combo.blockSignals(False)
+            self._sync_chapter_combo_to_page()
 
         def break_cycles(self) -> None:
             self._preview_closed = True
