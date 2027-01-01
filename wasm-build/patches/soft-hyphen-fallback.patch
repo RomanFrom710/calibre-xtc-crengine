@@ -1,0 +1,65 @@
+diff --git a/crengine/src/lvfont/lvfreetypeface.cpp b/crengine/src/lvfont/lvfreetypeface.cpp
+index e386351..4a12b05 100644
+--- a/crengine/src/lvfont/lvfreetypeface.cpp
++++ b/crengine/src/lvfont/lvfreetypeface.cpp
+@@ -535,6 +535,8 @@ LVFreeTypeFace::LVFreeTypeFace(LVMutex& mutex, FT_Library library,
+         , _face(NULL)
+         , _size(0)
+         , _hyphen_width(0)
++        , _hyphen_glyph_resolved(false)
++        , _hyphen_glyph_index(0)
+         , _baseline(0)
+         , _weight(400)
+         , _italic(0)
+@@ -1121,6 +1123,28 @@ bool LVFreeTypeFace::hbCalcCharWidth(LVCharPosInfo* posInfo, const LVCharTriplet
+ FT_UInt LVFreeTypeFace::getCharIndex(lUInt32 code, lChar32 def_char) {
+     if (code == '\t')
+         code = ' ';
++    if (code == UNICODE_SOFT_HYPHEN_CODE) {
++        if (!_hyphen_glyph_resolved) {
++            _hyphen_glyph_resolved = true;
++            _hyphen_glyph_index = 0;
++            if (_face && _slot) {
++                const lUInt32 candidates[] = { UNICODE_SOFT_HYPHEN_CODE, 0x2010, '-' };
++                for (lUInt32 cand : candidates) {
++                    FT_UInt idx = FT_Get_Char_Index(_face, cand);
++                    if (idx != 0 && FT_Load_Glyph(_face, idx, FT_LOAD_DEFAULT) == 0 &&
++                        _slot->metrics.width > 0 && _slot->metrics.horiAdvance > 0) {
++                        _hyphen_glyph_index = idx;
++                        break;
++                    }
++                }
++            }
++        }
++        if (_hyphen_glyph_index != 0)
++            return _hyphen_glyph_index;
++        if (def_char != 0)
++            return FT_Get_Char_Index(_face, def_char);
++        return 0;
++    }
+     FT_UInt ch_glyph_index = FT_Get_Char_Index(_face, code);
+     if (ch_glyph_index == 0 && code >= 0xF000 && code <= 0xF0FF) {
+         // If no glyph found and code is among the private unicode
+@@ -3311,6 +3335,9 @@ int LVFreeTypeFace::DrawTextString(LVDrawBuf* buf, int x, int y, const lChar32*
+ void LVFreeTypeFace::Clear() {
+     LVLock lock(_mutex);
+     clearCache();
++    _hyphen_width = 0;
++    _hyphen_glyph_resolved = false;
++    _hyphen_glyph_index = 0;
+ #if USE_HARFBUZZ == 1
+     if (_hb_font) {
+         hb_font_destroy(_hb_font);
+diff --git a/crengine/src/lvfont/lvfreetypeface.h b/crengine/src/lvfont/lvfreetypeface.h
+index d9d3626..55871f0 100644
+--- a/crengine/src/lvfont/lvfreetypeface.h
++++ b/crengine/src/lvfont/lvfreetypeface.h
+@@ -125,6 +125,8 @@ protected:
+     int _size;         // caracter height in pixels
+     int _height;       // full line height in pixels
+     int _hyphen_width;
++    bool _hyphen_glyph_resolved;
++    FT_UInt _hyphen_glyph_index;
+     int _baseline;
+     int _weight; // original font weight 400: normal, 700: bold, 100..900 thin..black
+     int _italic; // 0: regular, 1: italic, 2: fake/synthesized italic

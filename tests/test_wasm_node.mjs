@@ -470,6 +470,82 @@ async function main() {
   assert.ok(ls.darkCount > 1000);
 
   renderer.delete();
+
+  // Regression test: fonts whose U+00AD glyph is zero-width (e.g. Literata, IBM Plex Sans)
+  // must still render a visible hyphen at line breaks, while unbroken mid-word &shy; stays hidden.
+  function buildSingleParagraphEpub(bodyHtml) {
+    const ch = `<?xml version="1.0" encoding="utf-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml" xml:lang="ru">
+<head><title>Hyphen Test</title></head>
+<body>${bodyHtml}</body>
+</html>`;
+    const opf = `<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="2.0" unique-identifier="uid">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:identifier id="uid">urn:uuid:22222222-3333-4444-5555-666666666666</dc:identifier>
+    <dc:title>Hyphen Test</dc:title>
+    <dc:language>ru</dc:language>
+  </metadata>
+  <manifest><item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/></manifest>
+  <spine><itemref idref="ch1"/></spine>
+</package>`;
+    const container = `<?xml version="1.0" encoding="utf-8"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles>
+</container>`;
+    return buildStoreZip([
+      { name: "mimetype", data: "application/epub+zip" },
+      { name: "META-INF/container.xml", data: container },
+      { name: "OEBPS/content.opf", data: opf },
+      { name: "OEBPS/ch1.xhtml", data: ch },
+    ]);
+  }
+
+  function renderSinglePage(epubBytes, width, height, margin, face) {
+    const r = new mod.CrengineRenderer(width, height);
+    try {
+      r.setBaseStyleSheet(baseCss);
+      r.setFontFace(face);
+      r.setFontSize(32);
+      r.setMargins(margin, margin, margin, margin);
+      r.setTextAlign("left");
+      r.setHyphenation("ru-ru");
+      const ptr = copyIntoWasm(mod, epubBytes);
+      try {
+        assert.equal(r.loadEpubFromMemory(ptr, epubBytes.length), true);
+      } finally {
+        mod._free(ptr);
+      }
+      r.relayout();
+      return copyFrame(r, 0);
+    } finally {
+      r.delete();
+    }
+  }
+
+  const epubShy = buildSingleParagraphEpub('<p style="text-indent:0">Километ&#173;ров</p>');
+  const epubSpace = buildSingleParagraphEpub('<p style="text-indent:0">Километ ров</p>');
+  const epubSolid = buildSingleParagraphEpub('<p style="text-indent:0">Километров</p>');
+  const hyphenInkDiffs = {};
+  for (const face of expectedFaces) {
+    const solidStats = frameStats(renderSinglePage(epubSolid, 190, 200, 12, face));
+    const spaceStats = frameStats(renderSinglePage(epubSpace, 190, 200, 12, face));
+    const diff = solidStats.darkCount - spaceStats.darkCount;
+    hyphenInkDiffs[face] = diff;
+    assert.ok(
+      diff >= 12,
+      `Expected visible hyphen glyph for ${face}, dark pixel diff=${diff} ` +
+      `(solid=${solidStats.darkCount}, space=${spaceStats.darkCount})`
+    );
+
+    const wideShy = renderSinglePage(epubShy, 480, 200, 16, face);
+    const wideSolid = renderSinglePage(epubSolid, 480, 200, 16, face);
+    assert.equal(
+      bufferEqual(wideShy, wideSolid),
+      true,
+      `Mid-word soft hyphen must stay invisible when unbroken for ${face}`
+    );
+  }
   console.log(
     JSON.stringify({
       status: "ok",
@@ -481,6 +557,7 @@ async function main() {
       pagesLarge,
       landscapePages,
       stats0,
+      hyphenInkDiffs,
       weight400Mean: Number(w400.mean.toFixed(2)),
       weight700Mean: Number(w700.mean.toFixed(2)),
       gamma06Mean: Number(gLow.mean.toFixed(2)),

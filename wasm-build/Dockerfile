@@ -157,6 +157,11 @@ RUN git clone --depth 1 --branch 0.9.15 https://gitlab.com/coolreader-ng/crengin
  && echo "crengine-ng commit: ${ACTUAL_SHA}" \
  && test "${ACTUAL_SHA}" = "f03be5bb9b045c9de639a4e800188414204d7539"
 
+COPY patches/ /opt/wasm-patches/
+RUN for p in /opt/wasm-patches/*.patch; do \
+      [ -f "$p" ] && git -C /opt/crengine-ng apply "$p"; \
+    done
+
 COPY CrengineBridge.cpp /opt/wasm-bridge/CrengineBridge.cpp
 COPY build.sh /opt/wasm-bridge/build.sh
 RUN chmod +x /opt/wasm-bridge/build.sh

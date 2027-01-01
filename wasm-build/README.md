@@ -34,6 +34,10 @@ cp wasm-build/out/data/css/epub.css plugin/resources/css/
 cp wasm-build/out/data/hyph/*.pattern plugin/resources/hyph/
 ```
 
+## Local Patches
+
+- `patches/soft-hyphen-fallback.patch`: modern OpenType/Google Fonts (such as Literata and IBM Plex Sans) map `U+00AD` (soft hyphen) to an empty zero-width glyph. This patch makes `LVFreeTypeFace::getCharIndex` fall back to the font's visible hyphen (`U+2010` or `-`) when `U+00AD` has no visible width or advance, while keeping mid-word `&shy;` characters invisible.
+
 ## JavaScript API
 
 Initialized via `const mod = await CREngineNG();`:
