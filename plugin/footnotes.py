@@ -17,6 +17,7 @@ import re
 import urllib.parse
 import xml.etree.ElementTree as ET
 import zipfile
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -34,12 +35,16 @@ _ENTITY_RE = re.compile(r"&([a-zA-Z][a-zA-Z0-9]+);")
 _XML_ENTITIES = frozenset({"amp", "lt", "gt", "quot", "apos"})
 
 _HTML_EXTS = (".xhtml", ".html", ".htm")
+_ANALYSIS_EXTS = (".xhtml", ".html", ".htm", ".css", ".opf")
 _BLOCK_TAGS = frozenset({"aside", "li", "section", "div", "p"})
 _HEADING_TAGS = frozenset({"h1", "h2", "h3", "h4", "h5", "h6"})
 _MAJOR_HEADINGS = frozenset({"h1", "h2", "h3"})
 _NOTE_BODY_SIBLINGS = frozenset({"p", "div", "blockquote", "ul", "ol", "pre"})
 _INLINE_TAGS = frozenset({"a", "span", "sup", "sub", "b", "strong", "i", "em", "small"})
 _HOST_BLOCK_TAGS = frozenset({"p", "blockquote", "div", "h1", "h2", "h3", "h4", "h5", "h6"})
+_SOLE_LINK_BLOCK_TAGS = frozenset(
+    {"p", "li", "div", "td", "th", "h1", "h2", "h3", "h4", "h5", "h6"}
+)
 
 _EXPLICIT_NOTEREF_TYPES = frozenset({"noteref"})
 _EXPLICIT_NOTEREF_ROLES = frozenset({"doc-noteref"})
@@ -66,8 +71,12 @@ _CRENGINE_RECOGNIZED_CLASSES = frozenset(
     {"footnote", "note", "note1", "note2", "note3", "ntb", "ntb-txt", "ntb-txt-j"}
 )
 
-_MARKER_RE = re.compile(
-    r"^[\[\(\{]?(?:\d{1,4}|[*†‡§#]{1,3}|[a-zA-Zа-яА-Я]\d{0,2})[\]\)\}\.]?$"
+_PURE_MARKER_RE = re.compile(
+    r"^(?:[\[\(\{]?(?:\d{1,4}|[*†‡§#]{1,3}|[\u2460-\u2473]|[a-zA-Zа-яА-Я]\d{1,3})[\]\)\}\.]?"
+    r"|[\[\(\{](?:[a-zA-Zа-яА-Я]|[ivxlcdmIVXLCDM]{1,4})[\]\)\}])$"
+)
+_PREFIXED_MARKER_RE = re.compile(
+    r"^[\[\(\{]?[^\d\s\[\(\{]{1,14}[\.\s#№_-]{0,3}(\d{1,4}|[*†‡§]{1,3})[\]\)\}\.]?$"
 )
 _NOTE_ID_RE = re.compile(r"(?:^|[_-])(?:fn|ftn|note|n|endnote|footnote|com)\d*", re.IGNORECASE)
 _NOTE_FILE_RE = re.compile(r"(?:note|foot|endnote|split)", re.IGNORECASE)
@@ -77,8 +86,14 @@ _EMPTY_HEADING_RE = re.compile(
     re.IGNORECASE,
 )
 _WS_RE = re.compile(r"\s+")
+_CSS_COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
+_CSS_RULE_RE = re.compile(r"([^{}]+)\{([^{}]*)\}")
+_VERTICAL_ALIGN_SUP_RE = re.compile(r"vertical-align\s*:\s*(?:super|sub)\b", re.IGNORECASE)
+_CSS_CLASS_RE = re.compile(r"\.([A-Za-z_-][A-Za-z0-9_-]*)")
+_NON_WORD_RE = re.compile(r"[^\w\s]+", re.UNICODE)
 
 _MAX_HEURISTIC_FOOTNOTE_CHARS = 8000
+_MAX_STRONG_EVIDENCE_CHARS = 4000
 _LONG_FOOTNOTE_THRESHOLD = 400
 
 _INLINE_STYLE_CSS = ".xtc-fn-inline { font-size: 0.88em; font-style: italic; }"
@@ -101,6 +116,16 @@ class FootnoteStats:
     max_paragraphs: int = 0
     longest_label: str = ""
     long_count: int = 0
+
+
+@dataclass(frozen=True)
+class FootnoteTransformResult:
+    """Detailed result of analyzing and optionally transforming EPUB footnotes."""
+
+    files: dict[str, bytes]
+    stats: FootnoteStats
+    empty_note_files: set[str]
+    note_only_files: set[str]
 
 
 def estimate_footnote_screen_fraction(
@@ -356,18 +381,186 @@ def _is_crengine_recognized(el: ET.Element) -> bool:
     return False
 
 
-def _has_sup_or_sub_context(a_el: ET.Element, parent_map: dict[ET.Element, ET.Element]) -> bool:
+def _extract_spine_order(files: dict[str, bytes], doc_paths: Iterable[str]) -> dict[str, int]:
+    """Return 0-based reading order of XHTML documents from the OPF spine."""
+    order: dict[str, int] = {}
+    opf_entry = next((k for k in sorted(files) if k.lower().endswith(".opf")), None)
+    if opf_entry is not None:
+        try:
+            opf_root = ET.fromstring(files[opf_entry].decode("utf-8", errors="replace"))
+            opf_dir = posixpath.dirname(opf_entry)
+            id_to_path: dict[str, str] = {}
+            manifest = next(
+                (el for el in opf_root.iter() if _local_tag(el.tag) == "manifest"), None
+            )
+            if manifest is not None:
+                for item in manifest:
+                    if _local_tag(item.tag) != "item":
+                        continue
+                    item_id = item.attrib.get("id", "").strip()
+                    raw_href = urllib.parse.unquote(item.attrib.get("href", "").strip())
+                    href = raw_href.split("#", 1)[0]
+                    if not item_id or not href:
+                        continue
+                    joined = posixpath.normpath(posixpath.join(opf_dir, href) if opf_dir else href)
+                    if joined.startswith("./"):
+                        joined = joined[2:]
+                    id_to_path[item_id] = joined
+            spine = next((el for el in opf_root.iter() if _local_tag(el.tag) == "spine"), None)
+            if spine is not None:
+                for itemref in spine:
+                    if _local_tag(itemref.tag) != "itemref":
+                        continue
+                    idref = itemref.attrib.get("idref", "").strip()
+                    resolved = id_to_path.get(idref)
+                    if resolved and resolved not in order:
+                        order[resolved] = len(order)
+        except ET.ParseError:
+            pass
+
+    for path in sorted(doc_paths):
+        if path not in order:
+            order[path] = len(order)
+    return order
+
+
+def _extract_sup_css_classes(files: dict[str, bytes], docs: dict[str, ET.Element]) -> set[str]:
+    """Collect CSS class names declaring vertical-align: super or sub."""
+    chunks: list[str] = []
+    for name, raw in files.items():
+        if name.lower().endswith(".css"):
+            chunks.append(raw.decode("utf-8", errors="replace"))
+    for root in docs.values():
+        for el in root.iter():
+            if _local_tag(el.tag) == "style" and el.text:
+                chunks.append(el.text)
+    if not chunks:
+        return set()
+
+    sup_classes: set[str] = set()
+    css_text = _CSS_COMMENT_RE.sub("", "\n".join(chunks))
+    for match in _CSS_RULE_RE.finditer(css_text):
+        selector, decls = match.group(1), match.group(2)
+        if _VERTICAL_ALIGN_SUP_RE.search(decls):
+            for cls_match in _CSS_CLASS_RE.finditer(selector):
+                sup_classes.add(cls_match.group(1).lower())
+    return sup_classes
+
+
+def _element_has_sup_style(el: ET.Element, sup_classes: set[str]) -> bool:
+    if _local_tag(el.tag) in ("sup", "sub"):
+        return True
+    style_attr = el.attrib.get("style", "")
+    if style_attr and _VERTICAL_ALIGN_SUP_RE.search(style_attr):
+        return True
+    if sup_classes and (_attr_tokens(el, "class") & sup_classes):
+        return True
+    return False
+
+
+def _has_sup_or_sub_context(
+    a_el: ET.Element,
+    parent_map: dict[ET.Element, ET.Element],
+    sup_classes: set[str] | None = None,
+) -> bool:
+    classes = sup_classes or set()
     for desc in a_el.iter():
-        if desc is not a_el and _local_tag(desc.tag) in ("sup", "sub"):
+        if _element_has_sup_style(desc, classes):
             return True
     cur = parent_map.get(a_el)
     for _ in range(2):
         if cur is None:
             break
-        if _local_tag(cur.tag) in ("sup", "sub"):
+        if _element_has_sup_style(cur, classes):
             return True
         cur = parent_map.get(cur)
     return False
+
+
+def _is_sole_link_in_block(a_el: ET.Element, parent_map: dict[ET.Element, ET.Element]) -> bool:
+    """Return True if *a_el* has virtually no surrounding non-link text in its block."""
+    cur: ET.Element | None = parent_map.get(a_el)
+    block: ET.Element | None = None
+    while cur is not None:
+        tag = _local_tag(cur.tag)
+        if tag in ("body", "html"):
+            break
+        if tag in _SOLE_LINK_BLOCK_TAGS:
+            block = cur
+            break
+        cur = parent_map.get(cur)
+    if block is None:
+        return True
+    block_text = _collapse_ws(_elem_text(block))
+    link_text = _collapse_ws(_elem_text(a_el))
+    return (len(block_text) - len(link_text)) < 4
+
+
+def _classify_marker_text(raw_txt: str) -> tuple[str, str]:
+    """Classify link text as 'pure', 'prefixed', or 'prose' without word lists."""
+    text = _collapse_ws(raw_txt)
+    if not text:
+        return "prose", ""
+    if _PURE_MARKER_RE.match(text):
+        return "pure", _normalize_label(text)
+    if len(text) <= 20:
+        m = _PREFIXED_MARKER_RE.match(text)
+        if m:
+            return "prefixed", m.group(1)
+    return "prose", ""
+
+
+def _normalize_match_text(text: str) -> str:
+    return _collapse_ws(_NON_WORD_RE.sub(" ", text.lower()))
+
+
+def _title_matches_target(title_attr: str, target_text: str) -> bool:
+    nt = _normalize_match_text(title_attr)
+    nb = _normalize_match_text(target_text)
+    if not nt or not nb:
+        return False
+    if len(nt) >= 12 and len(nb) >= 12:
+        return nt[:25] in nb or nb[:25] in nt
+    if len(nt) >= 6 and len(nb) >= 6:
+        return nt in nb or nb in nt
+    return False
+
+
+def _target_has_backlink(
+    nodes: list[ET.Element],
+    t_path: str,
+    src_path: str,
+    src_ids: set[str],
+) -> bool:
+    for node in nodes:
+        for el in node.iter():
+            if _local_tag(el.tag) != "a":
+                continue
+            if "backlink" in _get_epub_type_tokens(el) or "doc-backlink" in _attr_tokens(
+                el, "role"
+            ):
+                return True
+            txt = _collapse_ws(_elem_text(el))
+            if txt and _BACKLINK_TEXT_RE.match(txt):
+                return True
+            href = el.attrib.get("href", "")
+            resolved = _resolve_href(t_path, href)
+            if resolved is None:
+                continue
+            dest_path, dest_id = resolved
+            if dest_path == src_path and (dest_id in src_ids or t_path != src_path):
+                return True
+    return False
+
+
+def _doc_total_text_len(root: ET.Element) -> int:
+    body, _ = _find_body_and_head(root)
+    target = body if body is not None else root
+    return len(_collapse_ws(_elem_text(target)))
+
+
+def _elem_doc_order(root: ET.Element) -> dict[ET.Element, int]:
+    return {el: idx for idx, el in enumerate(root.iter())}
 
 
 def _parse_xhtml(raw: bytes) -> ET.Element | None:
@@ -511,6 +704,8 @@ class _FootnoteRef:
     host_block: ET.Element | None
     target_key: tuple[str, str]
     label: str
+    is_prose_word: bool = False
+    shorten_marker: bool = False
 
 
 def _resolve_target_nodes(
@@ -600,12 +795,68 @@ def _find_host_block(
     return None
 
 
+@dataclass
+class _CandidateRef:
+    doc_path: str
+    a_el: ET.Element
+    raw_target: ET.Element
+    target_key: tuple[str, str]
+    all_nodes: list[ET.Element]
+    body_nodes: list[ET.Element]
+    heading_node: ET.Element | None
+    heading_txt: str
+    raw_txt: str
+    marker_kind: str
+    label: str
+    is_prose_word: bool
+    shorten_marker: bool
+    explicit: bool
+    already_crengine: bool
+    replace_el: ET.Element
+    host_block: ET.Element | None
+    src_ids: set[str]
+    has_sup: bool
+    title_matches: bool
+    has_backlink: bool
+    is_heading_note: bool
+    is_small_trailing_file: bool
+    target_after_in_same_doc: bool
+    id_or_file_hint: bool
+    target_len: int
+    style_sig: tuple[bool, tuple[str, ...], tuple[str, ...]]
+
+
+def _collect_sup_class_tokens(
+    el: ET.Element,
+    parent_map: dict[ET.Element, ET.Element],
+    sup_classes: set[str],
+) -> tuple[str, ...]:
+    if not sup_classes:
+        return ()
+    tokens: set[str] = set()
+    for desc in el.iter():
+        tokens |= _attr_tokens(desc, "class") & sup_classes
+    parent = parent_map.get(el)
+    if parent is not None:
+        tokens |= _attr_tokens(parent, "class") & sup_classes
+    return tuple(sorted(tokens))
+
+
 def _detect_footnotes(
     docs: dict[str, ET.Element],
+    spine_order: dict[str, int] | None = None,
+    sup_classes: set[str] | None = None,
 ) -> tuple[dict[tuple[str, str], _FootnoteTarget], list[_FootnoteRef], FootnoteStats]:
+    order_map = spine_order or {path: idx for idx, path in enumerate(sorted(docs))}
+    css_sup = sup_classes or set()
     parent_maps: dict[str, dict[ET.Element, ET.Element]] = {
         path: _build_parent_map(root) for path, root in docs.items()
     }
+    doc_orders: dict[str, dict[ET.Element, int]] = {
+        path: _elem_doc_order(root) for path, root in docs.items()
+    }
+    doc_text_lens: dict[str, int] = {path: _doc_total_text_len(root) for path, root in docs.items()}
+
     id_index: dict[tuple[str, str], ET.Element] = {}
     for path, root in docs.items():
         for el in root.iter():
@@ -613,11 +864,11 @@ def _detect_footnotes(
             if eid:
                 id_index.setdefault((path, eid), el)
 
-    targets: dict[tuple[str, str], _FootnoteTarget] = {}
-    refs: list[_FootnoteRef] = []
-
+    # Pass 1: apply Layer 0 hard exclusions and extract language-agnostic signals.
+    candidates: list[_CandidateRef] = []
     for doc_path, root in docs.items():
         pmap = parent_maps[doc_path]
+        src_spine_idx = order_map.get(doc_path, 0)
         for el in root.iter():
             if _local_tag(el.tag) != "a":
                 continue
@@ -648,17 +899,13 @@ def _detect_footnotes(
                 tp = t_pmap.get(raw_target)
                 if tp is not None and _local_tag(tp.tag) in _BLOCK_TAGS:
                     explicit_target = _is_explicit_target(tp)
-
             explicit = explicit_link or explicit_target
+
+            dst_spine_idx = order_map.get(t_path, 0)
             if not explicit:
-                if not raw_txt or not _MARKER_RE.match(raw_txt):
+                if dst_spine_idx < src_spine_idx:
                     continue
-                if not (
-                    _has_sup_or_sub_context(el, pmap)
-                    or bool((el.attrib.get("title") or "").strip())
-                    or bool(_NOTE_ID_RE.search(t_id))
-                    or bool(_NOTE_FILE_RE.search(t_path))
-                ):
+                if _is_sole_link_in_block(el, pmap):
                     continue
 
             resolved_nodes = _resolve_target_nodes(raw_target, t_pmap, explicit=explicit)
@@ -670,49 +917,188 @@ def _detect_footnotes(
             if any(el in set(n.iter()) for n in all_nodes):
                 continue
 
-            label = _normalize_label(raw_txt)
+            target_text = _collapse_ws(" ".join(_elem_text(n) for n in body_nodes))
+            target_len = len(target_text)
+            if target_len == 0:
+                continue
+            if not explicit and target_len > _MAX_HEURISTIC_FOOTNOTE_CHARS:
+                continue
+
+            src_ids: set[str] = set()
             src_id = _get_id(el)
-            replace_el = _is_single_wrapped_sup(el, pmap)
-            host_block = _find_host_block(replace_el, pmap)
-
-            target = targets.get(target_key)
-            if target is None:
-                already_cre = len(all_nodes) == 1 and _is_crengine_recognized(all_nodes[0])
-                target = _FootnoteTarget(
-                    key=target_key,
-                    doc_path=t_path,
-                    target_id=t_id,
-                    all_nodes=all_nodes,
-                    body_nodes=body_nodes,
-                    heading_node=heading_node,
-                    explicit=explicit,
-                    already_crengine=already_cre,
-                    label=label,
-                    paragraphs=[],
-                    ref_sources=set(),
-                )
-                targets[target_key] = target
-            elif not target.label and label:
-                target.label = label
-
             if src_id:
-                target.ref_sources.add((doc_path, src_id))
+                src_ids.add(src_id)
             parent_of_ref = pmap.get(el)
             if parent_of_ref is not None:
                 pid = _get_id(parent_of_ref)
                 if pid:
-                    target.ref_sources.add((doc_path, pid))
+                    src_ids.add(pid)
 
-            refs.append(
-                _FootnoteRef(
+            marker_kind, extracted_short = _classify_marker_text(raw_txt)
+            heading_txt = _collapse_ws(_elem_text(heading_node)) if heading_node is not None else ""
+            if marker_kind in ("pure", "prefixed") and extracted_short:
+                label = extracted_short
+            elif marker_kind == "prose" and heading_node is not None and 0 < len(heading_txt) <= 12:
+                label = _normalize_label(heading_txt)
+            else:
+                label = ""
+
+            has_sup = _has_sup_or_sub_context(el, pmap, css_sup)
+            title_attr = (el.attrib.get("title") or "").strip()
+            title_matches = bool(title_attr) and _title_matches_target(title_attr, target_text)
+            has_backlink = _target_has_backlink(all_nodes, t_path, doc_path, src_ids)
+            is_heading_note = heading_node is not None and 0 < len(heading_txt) <= 20
+            is_small_trailing_file = (
+                t_path != doc_path
+                and dst_spine_idx > src_spine_idx
+                and doc_text_lens.get(t_path, 0) <= _MAX_HEURISTIC_FOOTNOTE_CHARS
+            )
+            target_after_in_same_doc = (
+                t_path == doc_path
+                and doc_orders[t_path].get(raw_target, 0) > doc_orders[doc_path].get(el, 0)
+            )
+            id_or_file_hint = bool(_NOTE_ID_RE.search(t_id)) or bool(_NOTE_FILE_RE.search(t_path))
+            style_sig = (
+                has_sup,
+                tuple(sorted(_attr_tokens(el, "class"))),
+                _collect_sup_class_tokens(el, pmap, css_sup),
+            )
+
+            replace_el = _is_single_wrapped_sup(el, pmap)
+            host_block = _find_host_block(replace_el, pmap)
+            already_cre = len(all_nodes) == 1 and _is_crengine_recognized(all_nodes[0])
+
+            candidates.append(
+                _CandidateRef(
                     doc_path=doc_path,
                     a_el=el,
+                    raw_target=raw_target,
+                    target_key=target_key,
+                    all_nodes=all_nodes,
+                    body_nodes=body_nodes,
+                    heading_node=heading_node,
+                    heading_txt=heading_txt,
+                    raw_txt=raw_txt,
+                    marker_kind=marker_kind,
+                    label=label,
+                    is_prose_word=(marker_kind == "prose"),
+                    shorten_marker=(marker_kind == "prefixed" and bool(extracted_short)),
+                    explicit=explicit,
+                    already_crengine=already_cre,
                     replace_el=replace_el,
                     host_block=host_block,
-                    target_key=target_key,
-                    label=label or target.label,
+                    src_ids=src_ids,
+                    has_sup=has_sup,
+                    title_matches=title_matches,
+                    has_backlink=has_backlink,
+                    is_heading_note=is_heading_note,
+                    is_small_trailing_file=is_small_trailing_file,
+                    target_after_in_same_doc=target_after_in_same_doc,
+                    id_or_file_hint=id_or_file_hint,
+                    target_len=target_len,
+                    style_sig=style_sig,
                 )
             )
+
+    # Pass 2: compute cluster consistency across style_sig groups and accept notes.
+    cluster_targets: dict[
+        tuple[bool, tuple[str, ...], tuple[str, ...]], set[tuple[str, str]]
+    ] = {}
+    cluster_trailing_files: dict[tuple[bool, tuple[str, ...], tuple[str, ...]], set[str]] = {}
+    cluster_path_counts: dict[
+        tuple[bool, tuple[str, ...], tuple[str, ...]], dict[str, set[str]]
+    ] = {}
+    for cand in candidates:
+        if cand.explicit:
+            continue
+        sig = cand.style_sig
+        cluster_targets.setdefault(sig, set()).add(cand.target_key)
+        t_path, t_id = cand.target_key
+        cluster_path_counts.setdefault(sig, {}).setdefault(t_path, set()).add(t_id)
+        if cand.is_small_trailing_file:
+            cluster_trailing_files.setdefault(sig, set()).add(t_path)
+
+    targets: dict[tuple[str, str], _FootnoteTarget] = {}
+    refs: list[_FootnoteRef] = []
+
+    for cand in candidates:
+        sig = cand.style_sig
+        group_targets = cluster_targets.get(sig, set())
+        same_file_cluster = any(
+            len(ids) >= 2 for ids in cluster_path_counts.get(sig, {}).values()
+        )
+        trailing_file_cluster = len(cluster_trailing_files.get(sig, set())) >= 2
+        in_cluster = len(group_targets) >= 2 and (same_file_cluster or trailing_file_cluster)
+
+        accepted = False
+        if cand.explicit:
+            accepted = True
+        elif cand.has_backlink and cand.target_len <= _MAX_STRONG_EVIDENCE_CHARS:
+            accepted = True
+        elif cand.title_matches and cand.target_len <= _MAX_STRONG_EVIDENCE_CHARS:
+            accepted = True
+        else:
+            score = 0
+            if cand.has_sup:
+                score += 2
+            if cand.marker_kind == "pure":
+                score += 2
+            elif cand.marker_kind == "prefixed":
+                score += 1
+            if cand.is_small_trailing_file:
+                score += 2
+            elif cand.target_key[0] == cand.doc_path and cand.target_after_in_same_doc:
+                score += 1
+            if cand.is_heading_note or _local_tag(cand.raw_target.tag) == "li":
+                score += 2
+            if cand.id_or_file_hint:
+                score += 1
+            if in_cluster:
+                score += 2
+
+            if cand.marker_kind != "prose" and score >= 4:
+                accepted = True
+            elif cand.marker_kind == "prose" and score >= 6 and (cand.has_sup or in_cluster):
+                accepted = True
+
+        if not accepted:
+            continue
+
+        t_path, t_id = cand.target_key
+        target = targets.get(cand.target_key)
+        if target is None:
+            target = _FootnoteTarget(
+                key=cand.target_key,
+                doc_path=t_path,
+                target_id=t_id,
+                all_nodes=cand.all_nodes,
+                body_nodes=cand.body_nodes,
+                heading_node=cand.heading_node,
+                explicit=cand.explicit,
+                already_crengine=cand.already_crengine,
+                label=cand.label,
+                paragraphs=[],
+                ref_sources=set(),
+            )
+            targets[cand.target_key] = target
+        elif not target.label and cand.label:
+            target.label = cand.label
+
+        for sid in cand.src_ids:
+            target.ref_sources.add((cand.doc_path, sid))
+
+        refs.append(
+            _FootnoteRef(
+                doc_path=cand.doc_path,
+                a_el=cand.a_el,
+                replace_el=cand.replace_el,
+                host_block=cand.host_block,
+                target_key=cand.target_key,
+                label=cand.label or target.label,
+                is_prose_word=cand.is_prose_word,
+                shorten_marker=cand.shorten_marker,
+            )
+        )
 
     # Filter out any link that lives inside a detected footnote block (prevents backlink loops).
     fn_node_sets: dict[str, set[ET.Element]] = {}
@@ -762,30 +1148,50 @@ def _preceding_ends_with_space(parent: ET.Element, idx: int) -> bool:
     return (parent[idx - 1].tail or "").endswith((" ", "\t", "\n", "\xa0"))
 
 
-def _is_document_effectively_empty(root: ET.Element) -> bool:
+def _is_document_effectively_empty(
+    root: ET.Element,
+    ignore_nodes: set[ET.Element] | None = None,
+) -> bool:
+    ignored = ignore_nodes or set()
     body, _ = _find_body_and_head(root)
     if body is None:
         return False
-    for el in body.iter():
-        if el is body:
-            continue
-        tag = _local_tag(el.tag)
-        if tag in ("img", "image", "svg"):
+
+    def _walk(parent: ET.Element) -> bool:
+        if (parent.text or "").strip():
             return False
-        if tag in ("hr", "br", "a"):
-            continue
-        if tag in _HEADING_TAGS:
-            txt = _collapse_ws(_elem_text(el))
-            if txt and not _EMPTY_HEADING_RE.match(txt):
+        for el in parent:
+            if el in ignored:
+                if (el.tail or "").strip():
+                    return False
+                continue
+            tag = _local_tag(el.tag)
+            if tag in ("img", "image", "svg"):
                 return False
-            continue
-        if (el.text or "").strip():
-            return False
-        if (el.tail or "").strip():
-            return False
-    if (body.text or "").strip():
-        return False
-    return True
+            if tag in ("hr", "br"):
+                if (el.tail or "").strip():
+                    return False
+                continue
+            if tag == "a":
+                if not _walk(el):
+                    return False
+                if (el.tail or "").strip():
+                    return False
+                continue
+            if tag in _HEADING_TAGS:
+                txt = _collapse_ws(_elem_text(el))
+                if txt and not _EMPTY_HEADING_RE.match(txt):
+                    return False
+                if (el.tail or "").strip():
+                    return False
+                continue
+            if not _walk(el):
+                return False
+            if (el.tail or "").strip():
+                return False
+        return True
+
+    return _walk(body)
 
 
 def _add_class(el: ET.Element, cls_name: str) -> None:
@@ -795,15 +1201,53 @@ def _add_class(el: ET.Element, cls_name: str) -> None:
         el.attrib["class"] = " ".join(existing)
 
 
-def transform_epub_footnotes(
+def _shorten_marker_in_link(a_el: ET.Element, short_label: str) -> None:
+    """Replace verbose marker text inside *a_el* while preserving a <sup>/<span> wrapper."""
+    target = a_el
+    while len(target) == 1 and _local_tag(target[0].tag) in ("sup", "sub", "span"):
+        if (target.text or "").strip() or (target[0].tail or "").strip():
+            break
+        target = target[0]
+    for child in list(target):
+        target.remove(child)
+    target.text = short_label
+
+
+def _strip_link_to_span(a_el: ET.Element, ns: str) -> None:
+    """Convert an <a> element into a plain <span> keeping its prose text intact."""
+    a_el.tag = f"{{{ns}}}span" if ns else "span"
+    a_el.attrib.pop("href", None)
+    a_el.attrib.pop("title", None)
+    a_el.attrib.pop(f"{{{EPUB_NS}}}type", None)
+    a_el.attrib.pop("epub:type", None)
+    a_el.attrib.pop("role", None)
+    _add_class(a_el, "xtc-fn-term")
+
+
+def _compute_note_only_files(
+    targets: dict[tuple[str, str], _FootnoteTarget],
+    docs: dict[str, ET.Element],
+) -> set[str]:
+    nodes_by_doc: dict[str, set[ET.Element]] = {}
+    for target in targets.values():
+        if not target.paragraphs:
+            continue
+        nodes_by_doc.setdefault(target.doc_path, set()).update(target.all_nodes)
+    note_only: set[str] = set()
+    for doc_path, nodes in nodes_by_doc.items():
+        if _is_document_effectively_empty(docs[doc_path], ignore_nodes=nodes):
+            note_only.add(doc_path)
+    return note_only
+
+
+def transform_epub_footnotes_detailed(
     files: dict[str, bytes],
     mode: str = DEFAULT_FOOTNOTE_MODE,
-) -> tuple[dict[str, bytes], FootnoteStats, set[str]]:
+) -> FootnoteTransformResult:
     """Analyze and optionally transform footnotes inside an EPUB file map.
 
-    Returns ``(updated_files, stats, empty_note_files)`` where
-    ``empty_note_files`` lists XHTML paths that became empty after removing
-    inlined footnotes and should be dropped from the OPF ``<spine>``.
+    Accepts HTML documents plus optional ``.opf`` and ``.css`` entries so spine
+    reading order and stylesheet superscript classes inform detection.
     """
     norm_mode = normalize_footnote_mode(mode)
     docs: dict[str, ET.Element] = {}
@@ -814,11 +1258,24 @@ def transform_epub_footnotes(
                 docs[name] = parsed
 
     if not docs:
-        return dict(files), FootnoteStats(), set()
+        return FootnoteTransformResult(
+            files=dict(files),
+            stats=FootnoteStats(),
+            empty_note_files=set(),
+            note_only_files=set(),
+        )
 
-    targets, refs, stats = _detect_footnotes(docs)
+    spine_order = _extract_spine_order(files, docs.keys())
+    sup_classes = _extract_sup_css_classes(files, docs)
+    targets, refs, stats = _detect_footnotes(docs, spine_order=spine_order, sup_classes=sup_classes)
+    note_only_files = _compute_note_only_files(targets, docs) if targets else set()
     if not targets or norm_mode == "off":
-        return dict(files), stats, set()
+        return FootnoteTransformResult(
+            files=dict(files),
+            stats=stats,
+            empty_note_files=set(),
+            note_only_files=note_only_files,
+        )
 
     modified_docs: set[str] = set()
     removed_from_docs: set[str] = set()
@@ -872,6 +1329,11 @@ def transform_epub_footnotes(
                 )
                 modified_docs.add(target.doc_path)
 
+        for ref in refs:
+            if ref.shorten_marker and ref.label:
+                _shorten_marker_in_link(ref.a_el, ref.label)
+                modified_docs.add(ref.doc_path)
+
     elif norm_mode == "inline":
         for ref in refs:
             target = targets.get(ref.target_key)
@@ -887,13 +1349,21 @@ def transform_epub_footnotes(
             idx = siblings.index(ref.replace_el)
             ns = _namespace_of(docs[ref.doc_path])
             flat_text = " ".join(target.paragraphs)
-            prefix = "" if _preceding_ends_with_space(parent, idx) else " "
             label = ref.label or target.label
+            body = f"[{label}: {flat_text}]" if label else f"[{flat_text}]"
             span = _make_el(ns, "span", {"class": "xtc-fn-inline"})
-            span.text = f"{prefix}[{label}: {flat_text}]" if label else f"{prefix}[{flat_text}]"
-            span.tail = ref.replace_el.tail
-            parent.remove(ref.replace_el)
-            parent.insert(idx, span)
+            if ref.is_prose_word:
+                _strip_link_to_span(ref.a_el, ns)
+                span.text = f" {body}"
+                span.tail = ref.replace_el.tail
+                ref.replace_el.tail = None
+                parent.insert(idx + 1, span)
+            else:
+                prefix = "" if _preceding_ends_with_space(parent, idx) else " "
+                span.text = f"{prefix}{body}"
+                span.tail = ref.replace_el.tail
+                parent.remove(ref.replace_el)
+                parent.insert(idx, span)
             _inject_style(docs[ref.doc_path], _INLINE_STYLE_CSS, "xtc-fn-style")
             modified_docs.add(ref.doc_path)
 
@@ -919,9 +1389,15 @@ def transform_epub_footnotes(
             label = ref.label or target.label or "*"
             sup = _make_el(ns, "sup", {"class": "xtc-fn-mark"})
             sup.text = label
-            sup.tail = ref.replace_el.tail
-            parent.remove(ref.replace_el)
-            parent.insert(idx, sup)
+            if ref.is_prose_word:
+                _strip_link_to_span(ref.a_el, ns)
+                sup.tail = ref.replace_el.tail
+                ref.replace_el.tail = None
+                parent.insert(idx + 1, sup)
+            else:
+                sup.tail = ref.replace_el.tail
+                parent.remove(ref.replace_el)
+                parent.insert(idx, sup)
             _inject_style(docs[ref.doc_path], _AFTER_PARAGRAPH_STYLE_CSS, "xtc-fn-style")
             modified_docs.add(ref.doc_path)
 
@@ -932,7 +1408,7 @@ def transform_epub_footnotes(
                     seen.add(target.key)
                     block_footnotes.setdefault(bkey, []).append(target)
 
-        # Insert footnote blocks after their referencing blocks (reverse index safe via map).
+        # Insert footnote blocks after their referencing blocks.
         for (doc_path, host_block), fn_list in block_footnotes.items():
             ns = _namespace_of(docs[doc_path])
             pmap = parent_maps[doc_path]
@@ -963,7 +1439,21 @@ def transform_epub_footnotes(
     updated = dict(files)
     for doc_path in modified_docs:
         updated[doc_path] = _serialize_xhtml(docs[doc_path])
-    return updated, stats, empty_note_files
+    return FootnoteTransformResult(
+        files=updated,
+        stats=stats,
+        empty_note_files=empty_note_files,
+        note_only_files=note_only_files,
+    )
+
+
+def transform_epub_footnotes(
+    files: dict[str, bytes],
+    mode: str = DEFAULT_FOOTNOTE_MODE,
+) -> tuple[dict[str, bytes], FootnoteStats, set[str]]:
+    """Backwards-compatible wrapper returning ``(updated_files, stats, empty_note_files)``."""
+    res = transform_epub_footnotes_detailed(files, mode=mode)
+    return res.files, res.stats, res.empty_note_files
 
 
 def _build_fn_block(ns: str, target: _FootnoteTarget) -> ET.Element:
@@ -1012,10 +1502,9 @@ def analyze_epub_footnotes(epub_path: Path) -> FootnoteStats:
     files: dict[str, bytes] = {}
     with zipfile.ZipFile(epub_path, "r") as zf:
         for name in zf.namelist():
-            if name.lower().endswith(_HTML_EXTS):
+            if name.lower().endswith(_ANALYSIS_EXTS):
                 files[name] = zf.read(name)
-    _, stats, _ = transform_epub_footnotes(files, mode="off")
-    return stats
+    return transform_epub_footnotes_detailed(files, mode="off").stats
 
 
 def analyze_fb2_footnotes(fb2_path: Path) -> FootnoteStats:

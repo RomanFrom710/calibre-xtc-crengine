@@ -262,3 +262,236 @@ def test_footnote_warning_and_legacy_normalization() -> None:
     assert normalize_footnote_mode("Block after paragraph") == "after-paragraph"
     assert resolve_footnote_mode(SimpleNamespace(xtc_footnotes=False)) == "off"
     assert resolve_footnote_mode(SimpleNamespace(xtc_footnote_mode="inline")) == "inline"
+
+
+def test_verbose_russian_markers_title_match_and_ncx_pruning(tmp_path: Path) -> None:
+    opf = """<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="2.0">
+  <manifest>
+    <item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>
+    <item id="toc" href="index_split_000.xhtml" media-type="application/xhtml+xml"/>
+    <item id="ch1" href="index_split_001.xhtml" media-type="application/xhtml+xml"/>
+    <item id="n1" href="index_split_002.xhtml" media-type="application/xhtml+xml"/>
+    <item id="n13" href="index_split_003.xhtml" media-type="application/xhtml+xml"/>
+  </manifest>
+  <spine toc="ncx">
+    <itemref idref="toc"/>
+    <itemref idref="ch1"/>
+    <itemref idref="n1"/>
+    <itemref idref="n13"/>
+  </spine>
+</package>"""
+    ncx = """<?xml version="1.0" encoding="utf-8"?>
+<ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1">
+  <head><meta name="dtb:uid" content="id-1"/></head>
+  <docTitle><text>Book</text></docTitle>
+  <navMap>
+    <navPoint id="c1" playOrder="1">
+      <navLabel><text>Chapter 1</text></navLabel>
+      <content src="index_split_001.xhtml"/>
+    </navPoint>
+    <navPoint id="notes_grp" playOrder="2">
+      <navLabel><text>notes</text></navLabel>
+      <content src="index_split_000.xhtml#notes"/>
+      <navPoint id="np1" playOrder="3">
+        <navLabel><text>1</text></navLabel>
+        <content src="index_split_002.xhtml"/>
+      </navPoint>
+      <navPoint id="np13" playOrder="4">
+        <navLabel><text>13</text></navLabel>
+        <content src="index_split_003.xhtml"/>
+      </navPoint>
+    </navPoint>
+  </navMap>
+</ncx>"""
+    toc_xhtml = """<?xml version="1.0" encoding="utf-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml">
+  <body><ul>
+    <li><a href="index_split_001.xhtml#ch1">Chapter 1</a></li>
+    <li><a id="notes" href="#notes">notes</a><ul>
+      <li><a href="index_split_002.xhtml#Note_1">1</a></li>
+      <li><a href="index_split_003.xhtml#Note_13">13</a></li>
+    </ul></li>
+  </ul></body>
+</html>"""
+    ch1_xhtml = """<?xml version="1.0" encoding="utf-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml">
+  <body>
+    <h1 id="ch1">Chapter 1</h1>
+    <p>Имя Сита<a href="index_split_002.xhtml#Note_1"
+      title="Сита — супруга Рамы, мифического царя."><sup>Сноска1</sup></a> и ускорение g<a
+      href="index_split_003.xhtml#Note_13"
+      title="За нормальное ускорение силы тяжести принято считать 9,8 м/с²."><sup
+      class="calibre10">Ссылка13</sup></a>.</p>
+  </body>
+</html>"""
+    n1_xhtml = """<?xml version="1.0" encoding="utf-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml">
+  <body>
+    <h1 id="Note_1">1</h1>
+    <p><strong>Сита</strong> — супруга Рамы, мифического царя.</p>
+  </body>
+</html>"""
+    n13_xhtml = """<?xml version="1.0" encoding="utf-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml">
+  <body>
+    <h1 id="Note_13">13</h1>
+    <p>За нормальное ускорение силы тяжести принято считать 9,8 м/с².</p>
+  </body>
+</html>"""
+
+    src = tmp_path / "rama_like.epub"
+    with zipfile.ZipFile(src, "w") as zf:
+        zf.writestr("mimetype", "application/epub+zip")
+        zf.writestr("content.opf", opf)
+        zf.writestr("toc.ncx", ncx)
+        zf.writestr("index_split_000.xhtml", toc_xhtml)
+        zf.writestr("index_split_001.xhtml", ch1_xhtml)
+        zf.writestr("index_split_002.xhtml", n1_xhtml)
+        zf.writestr("index_split_003.xhtml", n13_xhtml)
+
+    # Bottom mode: shortens Сноска1/Ссылка13 -> 1/13 and prunes note entries from NCX.
+    dst_bot = tmp_path / "bot.epub"
+    _, stats_bot = postprocess_epub_zip_with_stats(src, dst_bot, footnote_mode="bottom")
+    assert stats_bot.count == 2
+    with zipfile.ZipFile(dst_bot) as zf:
+        ch1_bot = zf.read("index_split_001.xhtml").decode("utf-8")
+        assert ">1<" in ch1_bot
+        assert ">13<" in ch1_bot
+        assert "Сноска1" not in ch1_bot
+        assert "Ссылка13" not in ch1_bot
+        ncx_bot = zf.read("toc.ncx").decode("utf-8")
+        assert "ns0:" not in ncx_bot
+        assert "index_split_001.xhtml" in ncx_bot
+        assert "index_split_002.xhtml" not in ncx_bot
+        assert "index_split_003.xhtml" not in ncx_bot
+        assert "notes_grp" not in ncx_bot
+
+    # Inline mode: clean labels, removes emptied files from spine & NCX.
+    dst_in = tmp_path / "in.epub"
+    _, stats_in = postprocess_epub_zip_with_stats(src, dst_in, footnote_mode="inline")
+    assert stats_in.count == 2
+    with zipfile.ZipFile(dst_in) as zf:
+        ch1_in = zf.read("index_split_001.xhtml").decode("utf-8")
+        assert "[1: Сита — супруга Рамы, мифического царя.]" in ch1_in
+        assert "[13: За нормальное ускорение силы тяжести принято считать 9,8 м/с².]" in ch1_in
+        opf_in = zf.read("content.opf").decode("utf-8")
+        assert 'idref="n1"' not in opf_in
+        assert 'idref="n13"' not in opf_in
+        ncx_in = zf.read("toc.ncx").decode("utf-8")
+        assert "index_split_002.xhtml" not in ncx_in
+        assert "notes_grp" not in ncx_in
+
+    # After-paragraph mode: clean superscript marks + block after paragraph.
+    dst_blk = tmp_path / "blk.epub"
+    postprocess_epub_zip_with_stats(src, dst_blk, footnote_mode="after-paragraph")
+    with zipfile.ZipFile(dst_blk) as zf:
+        ch1_blk = zf.read("index_split_001.xhtml").decode("utf-8")
+        assert '<sup class="xtc-fn-mark">13</sup>' in ch1_blk
+        assert 'class="xtc-fn-block"' in ch1_blk
+
+
+def test_bidirectional_pair_preserves_prose_word() -> None:
+    opf = b"""<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="2.0">
+  <manifest>
+    <item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
+    <item id="end" href="end.xhtml" media-type="application/xhtml+xml"/>
+  </manifest>
+  <spine><itemref idref="ch1"/><itemref idref="end"/></spine>
+</package>"""
+    ch1 = """<?xml version="1.0" encoding="utf-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml">
+  <body>
+    <p>Начинает сказываться сила <a id="src1" href="end.xhtml#e1">Кориолиса</a> в полете.</p>
+  </body>
+</html>""".encode()
+    end = """<?xml version="1.0" encoding="utf-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml">
+  <body>
+    <div id="e1"><p>Отклонение тел из-за вращения Земли. <a href="ch1.xhtml#src1">↩</a></p></div>
+  </body>
+</html>""".encode()
+    files = {"content.opf": opf, "ch1.xhtml": ch1, "end.xhtml": end}
+
+    out_in, stats_in, _ = transform_epub_footnotes(files, "inline")
+    assert stats_in.count == 1
+    html_in = out_in["ch1.xhtml"].decode("utf-8")
+    assert "Кориолиса" in html_in
+    assert "[Отклонение тел из-за вращения Земли.]" in html_in
+    assert "в полете." in html_in
+    assert "href=" not in html_in
+
+    out_blk, _, _ = transform_epub_footnotes(files, "after-paragraph")
+    html_blk = out_blk["ch1.xhtml"].decode("utf-8")
+    assert "Кориолиса" in html_blk
+    assert 'class="xtc-fn-mark"' in html_blk
+    assert "Отклонение тел из-за вращения Земли." in html_blk
+
+
+def test_language_agnostic_css_superscript_cluster_scoring() -> None:
+    opf = b"""<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="2.0">
+  <manifest>
+    <item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
+    <item id="end" href="endnotes.xhtml" media-type="application/xhtml+xml"/>
+  </manifest>
+  <spine><itemref idref="ch1"/><itemref idref="end"/></spine>
+</package>"""
+    css = b".fn-sup { vertical-align: super; font-size: 0.75em; }"
+    ch1 = b"""<?xml version="1.0" encoding="utf-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml">
+  <body>
+    <p>Pierwsze zdanie z przypisem<a
+      href="endnotes.xhtml#e1"><span class="fn-sup">Przyp. 1</span></a> w tekscie.</p>
+    <p>Drugie zdanie z przypisem<a
+      href="endnotes.xhtml#e2"><span class="fn-sup">Przyp. 2</span></a> na koncu.</p>
+  </body>
+</html>"""
+    end = b"""<?xml version="1.0" encoding="utf-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml">
+  <body>
+    <p id="e1">Pierwszy komentarz autora bez linku zwrotnego.</p>
+    <p id="e2">Drugi komentarz autora bez linku zwrotnego.</p>
+  </body>
+</html>"""
+    out_in, stats, empty = transform_epub_footnotes(
+        {"content.opf": opf, "stylesheet.css": css, "ch1.xhtml": ch1, "endnotes.xhtml": end},
+        "inline",
+    )
+    assert stats.count == 2
+    assert "endnotes.xhtml" in empty
+    html_in = out_in["ch1.xhtml"].decode("utf-8")
+    assert "[1: Pierwszy komentarz autora bez linku zwrotnego.]" in html_in
+    assert "[2: Drugi komentarz autora bez linku zwrotnego.]" in html_in
+
+
+def test_false_positive_guards() -> None:
+    long_body = "Long chapter sentence. " * 450  # > 10,000 chars
+    opf = b"""<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="2.0">
+  <manifest>
+    <item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
+    <item id="ch2" href="ch2.xhtml" media-type="application/xhtml+xml"/>
+  </manifest>
+  <spine><itemref idref="ch1"/><itemref idref="ch2"/></spine>
+</package>"""
+    ch1 = b"""<?xml version="1.0" encoding="utf-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml">
+  <body>
+    <p><a href="ch2.xhtml#sec1">1</a></p>
+    <p id="back1">Intro paragraph with details mentioned later in the book.</p>
+    <p>For background see <a href="ch2.xhtml#sec1">Chapter 2</a> right ahead.</p>
+  </body>
+</html>"""
+    ch2 = f"""<?xml version="1.0" encoding="utf-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml">
+  <body>
+    <div id="sec1"><p>{long_body}</p></div>
+    <p>As discussed earlier <a href="ch1.xhtml#back1">1</a> in the introduction.</p>
+  </body>
+</html>""".encode()
+    _, stats, _ = transform_epub_footnotes(
+        {"content.opf": opf, "ch1.xhtml": ch1, "ch2.xhtml": ch2}, "off"
+    )
+    assert stats.count == 0

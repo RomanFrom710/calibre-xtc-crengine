@@ -6,6 +6,8 @@ import os
 import posixpath
 import re
 import tempfile
+import urllib.parse
+import xml.etree.ElementTree as ET
 import zipfile
 from dataclasses import dataclass, field
 from io import BytesIO
@@ -14,8 +16,8 @@ from typing import Any
 
 from PIL import Image
 
-from .constants import DEFAULT_FOOTNOTE_MODE
-from .footnotes import FootnoteStats, transform_epub_footnotes
+from .constants import DEFAULT_FOOTNOTE_MODE, normalize_footnote_mode
+from .footnotes import FootnoteStats, transform_epub_footnotes_detailed
 
 # Regex rules for optional e-paper CSS sanitization.
 _PROBLEMATIC_CSS_PATTERNS: tuple[re.Pattern[str], ...] = (
@@ -139,6 +141,61 @@ def _strip_empty_note_spine_items(
     )
 
 
+def _prune_ncx_navpoints(ncx_path: str, ncx_bytes: bytes, drop_files: set[str]) -> bytes:
+    """Remove NCX navPoints targeting *drop_files* and empty parent groups."""
+    if not drop_files:
+        return ncx_bytes
+    try:
+        root = ET.fromstring(ncx_bytes.decode("utf-8", errors="replace"))
+    except ET.ParseError:
+        return ncx_bytes
+
+    def _local(tag: str) -> str:
+        return tag.rsplit("}", 1)[1].lower() if "}" in tag else tag.lower()
+
+    base_dir = posixpath.dirname(ncx_path)
+
+    def _resolve(src: str) -> str:
+        raw = urllib.parse.unquote(src.strip()).split("#", 1)[0]
+        if not raw:
+            return ""
+        joined = posixpath.normpath(posixpath.join(base_dir, raw) if base_dir else raw)
+        return joined[2:] if joined.startswith("./") else joined
+
+    removed_any = False
+
+    def _prune(parent: ET.Element) -> None:
+        nonlocal removed_any
+        for child in list(parent):
+            if _local(child.tag) != "navpoint":
+                _prune(child)
+                continue
+            had_children = any(_local(sub.tag) == "navpoint" for sub in child)
+            _prune(child)
+            has_children = any(_local(sub.tag) == "navpoint" for sub in child)
+            content = next((sub for sub in child if _local(sub.tag) == "content"), None)
+            target = _resolve(content.attrib.get("src", "")) if content is not None else ""
+            if (target and target in drop_files) or (had_children and not has_children):
+                parent.remove(child)
+                removed_any = True
+
+    _prune(root)
+    if not removed_any:
+        return ncx_bytes
+
+    ncx_ns = ""
+    if root.tag.startswith("{") and "}" in root.tag:
+        ncx_ns = root.tag[1:].split("}", 1)[0]
+        prefix = f"{{{ncx_ns}}}"
+        for el in root.iter():
+            if el.tag.startswith(prefix):
+                el.tag = el.tag[len(prefix) :]
+        if "xmlns" not in root.attrib:
+            root.attrib["xmlns"] = ncx_ns
+    xml_str = ET.tostring(root, encoding="unicode")
+    return f'<?xml version="1.0" encoding="utf-8"?>\n{xml_str}'.encode()
+
+
 def postprocess_epub_zip_with_stats(
     src_epub: Path,
     dst_epub: Path,
@@ -147,17 +204,25 @@ def postprocess_epub_zip_with_stats(
     strip_cover_spine: bool = False,
     footnote_mode: str = DEFAULT_FOOTNOTE_MODE,
 ) -> tuple[Path, FootnoteStats]:
-    """Optionally transform footnotes, sanitize CSS/XHTML, and clean OPF spine."""
+    """Optionally transform footnotes, sanitize CSS/XHTML, and clean OPF spine & NCX TOC."""
     with zipfile.ZipFile(src_epub, "r") as zin:
         entries = list(zin.infolist())
         raw_map: dict[str, bytes] = {item.filename: zin.read(item.filename) for item in entries}
 
-    # Run footnote analysis/rewrite before CSS cleanup so XHTML structure is intact.
-    html_files = {k: v for k, v in raw_map.items() if k.lower().endswith(_HTML_EXTS)}
-    updated_html, fn_stats, empty_note_files = transform_epub_footnotes(
-        html_files, mode=footnote_mode
+    # Pass HTML + CSS + OPF so spine order and stylesheet superscript classes inform detection.
+    analysis_exts = _HTML_EXTS + (".css", ".opf")
+    analysis_files = {k: v for k, v in raw_map.items() if k.lower().endswith(analysis_exts)}
+    fn_res = transform_epub_footnotes_detailed(analysis_files, mode=footnote_mode)
+    for k, v in fn_res.files.items():
+        if k.lower().endswith(_HTML_EXTS):
+            raw_map[k] = v
+
+    fn_stats = fn_res.stats
+    empty_note_files = fn_res.empty_note_files
+    norm_fn_mode = normalize_footnote_mode(footnote_mode)
+    toc_drop_files = (
+        empty_note_files | fn_res.note_only_files if norm_fn_mode != "off" else set()
     )
-    raw_map.update(updated_html)
 
     opf_cover_ids: set[str] = set()
     if strip_cover_spine:
@@ -210,6 +275,8 @@ def postprocess_epub_zip_with_stats(
                 if empty_note_files:
                     text = _strip_empty_note_spine_items(item.filename, text, empty_note_files)
                 raw = text.encode("utf-8")
+            elif lower.endswith(".ncx") and toc_drop_files:
+                raw = _prune_ncx_navpoints(item.filename, raw, toc_drop_files)
 
             info = zipfile.ZipInfo(item.filename, date_time=item.date_time)
             info.compress_type = zipfile.ZIP_DEFLATED
