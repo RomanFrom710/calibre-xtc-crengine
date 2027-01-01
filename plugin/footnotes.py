@@ -70,6 +70,8 @@ _EXPLICIT_TARGET_CLASSES = frozenset(
 _CRENGINE_RECOGNIZED_CLASSES = frozenset(
     {"footnote", "note", "note1", "note2", "note3", "ntb", "ntb-txt", "ntb-txt-j"}
 )
+_TOC_EPUB_TYPES = frozenset({"toc", "landmarks", "page-list", "loi", "lot"})
+_TOC_ROLES = frozenset({"doc-toc", "doc-pagelist"})
 
 _PURE_MARKER_RE = re.compile(
     r"^(?:[\[\(\{]?(?:\d{1,4}|[*†‡§#]{1,3}|[\u2460-\u2473]|[a-zA-Zа-яА-Я]\d{1,3})[\]\)\}\.]?"
@@ -323,6 +325,10 @@ def _is_inside_nav_or_toc(elem: ET.Element, parent_map: dict[ET.Element, ET.Elem
         tag = _local_tag(cur.tag)
         if tag == "nav":
             return True
+        if _get_epub_type_tokens(cur) & _TOC_EPUB_TYPES:
+            return True
+        if _attr_tokens(cur, "role") & _TOC_ROLES:
+            return True
         if tag in ("ul", "ol") and _is_toc_list(cur):
             return True
         cur = parent_map.get(cur)
@@ -426,6 +432,38 @@ def _extract_spine_order(files: dict[str, bytes], doc_paths: Iterable[str]) -> d
     return order
 
 
+def _extract_toc_files(files: dict[str, bytes]) -> set[str]:
+    """Return normalized document paths marked as navigation/TOC in the OPF."""
+    toc_files: set[str] = set()
+    opf_entry = next((k for k in sorted(files) if k.lower().endswith(".opf")), None)
+    if opf_entry is None:
+        return toc_files
+    try:
+        opf_root = ET.fromstring(files[opf_entry].decode("utf-8", errors="replace"))
+        opf_dir = posixpath.dirname(opf_entry)
+
+        def _norm_opf_href(raw_val: str) -> str:
+            href = urllib.parse.unquote(raw_val.strip()).split("#", 1)[0]
+            if not href:
+                return ""
+            joined = posixpath.normpath(posixpath.join(opf_dir, href) if opf_dir else href)
+            return joined[2:] if joined.startswith("./") else joined
+
+        for el in opf_root.iter():
+            tag = _local_tag(el.tag)
+            if tag == "item" and "nav" in _attr_tokens(el, "properties"):
+                path = _norm_opf_href(el.attrib.get("href", ""))
+                if path:
+                    toc_files.add(path)
+            elif tag == "reference" and el.attrib.get("type", "").strip().lower() == "toc":
+                path = _norm_opf_href(el.attrib.get("href", ""))
+                if path:
+                    toc_files.add(path)
+    except ET.ParseError:
+        pass
+    return toc_files
+
+
 def _extract_sup_css_classes(files: dict[str, bytes], docs: dict[str, ET.Element]) -> set[str]:
     """Collect CSS class names declaring vertical-align: super or sub."""
     chunks: list[str] = []
@@ -480,7 +518,7 @@ def _has_sup_or_sub_context(
 
 
 def _is_sole_link_in_block(a_el: ET.Element, parent_map: dict[ET.Element, ET.Element]) -> bool:
-    """Return True if *a_el* has virtually no surrounding non-link text in its block."""
+    """Return True if *a_el*'s enclosing block has virtually no text outside <a> links."""
     cur: ET.Element | None = parent_map.get(a_el)
     block: ET.Element | None = None
     while cur is not None:
@@ -493,9 +531,20 @@ def _is_sole_link_in_block(a_el: ET.Element, parent_map: dict[ET.Element, ET.Ele
         cur = parent_map.get(cur)
     if block is None:
         return True
-    block_text = _collapse_ws(_elem_text(block))
-    link_text = _collapse_ws(_elem_text(a_el))
-    return (len(block_text) - len(link_text)) < 4
+
+    def _collect_non_link_text(el: ET.Element) -> str:
+        parts: list[str] = []
+        if el.text:
+            parts.append(el.text)
+        for ch in el:
+            if _local_tag(ch.tag) != "a":
+                parts.append(_collect_non_link_text(ch))
+            if ch.tail:
+                parts.append(ch.tail)
+        return "".join(parts)
+
+    non_link_text = _collapse_ws(_collect_non_link_text(block))
+    return len(non_link_text) < 4
 
 
 def _classify_marker_text(raw_txt: str) -> tuple[str, str]:
@@ -528,12 +577,49 @@ def _title_matches_target(title_attr: str, target_text: str) -> bool:
     return False
 
 
+def _non_return_link_text(
+    nodes: list[ET.Element],
+    t_path: str,
+    src_path: str,
+) -> str:
+    """Collect text from *nodes*, excluding backlinks and links pointing back to *src_path*."""
+
+    def _is_return_link(el: ET.Element) -> bool:
+        if _local_tag(el.tag) != "a":
+            return False
+        if "backlink" in _get_epub_type_tokens(el) or "doc-backlink" in _attr_tokens(el, "role"):
+            return True
+        txt = _collapse_ws(_elem_text(el))
+        if txt and _BACKLINK_TEXT_RE.match(txt):
+            return True
+        href = el.attrib.get("href", "")
+        resolved = _resolve_href(t_path, href)
+        if resolved is not None and resolved[0] == src_path:
+            return True
+        return False
+
+    def _walk(el: ET.Element) -> str:
+        parts: list[str] = []
+        if el.text:
+            parts.append(el.text)
+        for ch in el:
+            if not _is_return_link(ch):
+                parts.append(_walk(ch))
+            if ch.tail:
+                parts.append(ch.tail)
+        return "".join(parts)
+
+    return " ".join(_walk(node) for node in nodes if not _is_return_link(node))
+
+
 def _target_has_backlink(
     nodes: list[ET.Element],
     t_path: str,
     src_path: str,
     src_ids: set[str],
 ) -> bool:
+    if len(_collapse_ws(_non_return_link_text(nodes, t_path, src_path))) < 2:
+        return False
     for node in nodes:
         for el in node.iter():
             if _local_tag(el.tag) != "a":
@@ -855,9 +941,11 @@ def _detect_footnotes(
     docs: dict[str, ET.Element],
     spine_order: dict[str, int] | None = None,
     sup_classes: set[str] | None = None,
+    toc_files: set[str] | None = None,
 ) -> tuple[dict[tuple[str, str], _FootnoteTarget], list[_FootnoteRef], FootnoteStats]:
     order_map = spine_order or {path: idx for idx, path in enumerate(sorted(docs))}
     css_sup = sup_classes or set()
+    toc_doc_set = toc_files or set()
     parent_maps: dict[str, dict[ET.Element, ET.Element]] = {
         path: _build_parent_map(root) for path, root in docs.items()
     }
@@ -876,6 +964,8 @@ def _detect_footnotes(
     # Pass 1: apply Layer 0 hard exclusions and extract language-agnostic signals.
     candidates: list[_CandidateRef] = []
     for doc_path, root in docs.items():
+        if doc_path in toc_doc_set:
+            continue
         pmap = parent_maps[doc_path]
         src_spine_idx = order_map.get(doc_path, 0)
         for el in root.iter():
@@ -912,6 +1002,8 @@ def _detect_footnotes(
 
             dst_spine_idx = order_map.get(t_path, 0)
             if not explicit:
+                if t_path in toc_doc_set or _is_inside_nav_or_toc(raw_target, t_pmap):
+                    continue
                 if dst_spine_idx < src_spine_idx:
                     continue
                 if _is_sole_link_in_block(el, pmap):
@@ -931,6 +1023,11 @@ def _detect_footnotes(
             if target_len == 0:
                 continue
             if not explicit and target_len > _MAX_HEURISTIC_FOOTNOTE_CHARS:
+                continue
+            if (
+                not explicit
+                and len(_collapse_ws(_non_return_link_text(body_nodes, t_path, doc_path))) < 2
+            ):
                 continue
 
             src_ids: set[str] = set()
@@ -1286,7 +1383,10 @@ def transform_epub_footnotes_detailed(
 
     spine_order = _extract_spine_order(files, docs.keys())
     sup_classes = _extract_sup_css_classes(files, docs)
-    targets, refs, stats = _detect_footnotes(docs, spine_order=spine_order, sup_classes=sup_classes)
+    toc_files = _extract_toc_files(files)
+    targets, refs, stats = _detect_footnotes(
+        docs, spine_order=spine_order, sup_classes=sup_classes, toc_files=toc_files
+    )
     note_only_files = _compute_note_only_files(targets, docs) if targets else set()
     if not targets or norm_mode == "off":
         if targets and norm_mode == "off" and mark_refs:

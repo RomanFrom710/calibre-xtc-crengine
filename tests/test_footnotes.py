@@ -600,3 +600,106 @@ def test_fb2epub_span_wrapped_notes_and_title_div_cleanup(tmp_path: Path) -> Non
             assert 'idref="ch2"' not in opf_m
             assert "ch2.xhtml" not in ncx_m
 
+
+def test_chapter_heading_toc_links_not_footnotes_and_valid_edge_cases() -> None:
+    # 1. EPUB 3 chapter heading with two links pointing to trailing contents.xhtml (epub:type=toc).
+    opf_epub3 = b"""<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+  <manifest>
+    <item id="ch3" href="chapter3.xhtml" media-type="application/xhtml+xml"/>
+    <item id="contents" href="contents.xhtml" media-type="application/xhtml+xml"/>
+  </manifest>
+  <spine>
+    <itemref idref="ch3"/>
+    <itemref idref="contents" linear="no"/>
+  </spine>
+  <guide><reference href="contents.xhtml" title="Contents" type="toc"/></guide>
+</package>"""
+    ch3_epub3 = b"""<?xml version="1.0" encoding="utf-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">
+  <body>
+    <h2 class="CHAPTER" id="ch3">
+      <span class="CN"><a href="contents.xhtml#c_ch3">3.</a></span>
+      <span class="CT"><a href="contents.xhtml#c_ch3">Attention</a></span>
+    </h2>
+    <p>Opening body paragraph after the heading.</p>
+  </body>
+</html>"""
+    contents_epub3 = b"""<?xml version="1.0" encoding="utf-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">
+  <body>
+    <section epub:type="toc" role="doc-toc">
+      <ol class="toc">
+        <li id="c_ch3"><a href="chapter3.xhtml#ch3">3. Attention</a></li>
+      </ol>
+    </section>
+  </body>
+</html>"""
+    _, stats_e3, _ = transform_epub_footnotes(
+        {"content.opf": opf_epub3, "chapter3.xhtml": ch3_epub3, "contents.xhtml": contents_epub3},
+        "inline",
+    )
+    assert stats_e3.count == 0
+
+    # 2. EPUB 2 variant without epub:type="toc", <guide>, or <ol> (circular link-only target).
+    opf_epub2 = b"""<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="2.0">
+  <manifest>
+    <item id="ch3" href="chapter3.xhtml" media-type="application/xhtml+xml"/>
+    <item id="contents" href="contents.xhtml" media-type="application/xhtml+xml"/>
+  </manifest>
+  <spine><itemref idref="ch3"/><itemref idref="contents"/></spine>
+</package>"""
+    ch3_epub2 = b"""<?xml version="1.0" encoding="utf-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml">
+  <body>
+    <h2 id="ch3">Chapter <a href="contents.xhtml#c_ch3">Attention</a></h2>
+    <p>Opening body paragraph after the heading.</p>
+  </body>
+</html>"""
+    contents_epub2 = b"""<?xml version="1.0" encoding="utf-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml">
+  <body>
+    <p id="c_ch3"><a href="chapter3.xhtml#ch3">3. Attention</a></p>
+  </body>
+</html>"""
+    _, stats_e2, _ = transform_epub_footnotes(
+        {"content.opf": opf_epub2, "chapter3.xhtml": ch3_epub2, "contents.xhtml": contents_epub2},
+        "inline",
+    )
+    assert stats_e2.count == 0
+
+    # 3. Valid footnote inside a chapter heading must still be detected.
+    opf_valid = b"""<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="2.0">
+  <manifest>
+    <item id="ch3" href="chapter3.xhtml" media-type="application/xhtml+xml"/>
+    <item id="notes" href="notes.xhtml" media-type="application/xhtml+xml"/>
+  </manifest>
+  <spine><itemref idref="ch3"/><itemref idref="notes"/></spine>
+</package>"""
+    ch3_valid = b"""<?xml version="1.0" encoding="utf-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml">
+  <body>
+    <h2>3. Attention<sup><a id="r1" href="notes.xhtml#fn1">1</a></sup></h2>
+    <p>Claim<sup><a id="r2" href="notes.xhtml#fn2">2</a></sup> in text.</p>
+  </body>
+</html>"""
+    notes_valid = b"""<?xml version="1.0" encoding="utf-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml">
+  <body>
+    <p id="fn1"><a href="chapter3.xhtml#r1">1.</a> Explanatory note text.</p>
+    <p id="fn2"><a href="https://example.com/paper">https://example.com/paper</a>
+      <a href="chapter3.xhtml#r2">&#8617;</a></p>
+  </body>
+</html>"""
+    out_valid, stats_valid, _ = transform_epub_footnotes(
+        {"content.opf": opf_valid, "chapter3.xhtml": ch3_valid, "notes.xhtml": notes_valid},
+        "inline",
+    )
+    assert stats_valid.count == 2
+    html_valid = out_valid["chapter3.xhtml"].decode("utf-8")
+    assert "[1: Explanatory note text.]" in html_valid
+    assert "[2: https://example.com/paper]" in html_valid
+
+
