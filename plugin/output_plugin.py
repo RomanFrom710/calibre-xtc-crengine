@@ -41,7 +41,9 @@ from .constants import (
     DEFAULT_PROGRESS_HEIGHT,
     DEFAULT_PROGRESS_PERCENTAGE,
     DEFAULT_PROGRESS_POSITION,
+    DEFAULT_SHOW_CHAPTER_NUMBER,
     DEFAULT_SHOW_CHAPTER_PROGRESS,
+    DEFAULT_SHOW_CHAPTER_TITLE,
     DEFAULT_SHOW_PAGE_NUMBER,
     DEFAULT_SHOW_PROGRESS_BAR,
     DEFAULT_TEXT_ALIGN,
@@ -236,6 +238,22 @@ class XTCOutputPlugin(OutputFormatPlugin):
             name="xtc_show_chapter_progress",
             recommended_value=DEFAULT_SHOW_CHAPTER_PROGRESS,
             help="Show current/total chapter page progress in status bar.",
+        ),
+        OptionRecommendation(
+            name="xtc_show_chapter_number",
+            recommended_value=DEFAULT_SHOW_CHAPTER_NUMBER,
+            help=(
+                "Show current/total chapter number on the left side of the status bar "
+                "(e.g. 5/24)."
+            ),
+        ),
+        OptionRecommendation(
+            name="xtc_show_chapter_title",
+            recommended_value=DEFAULT_SHOW_CHAPTER_TITLE,
+            help=(
+                "Show current chapter title on the left side of the status bar, "
+                "truncated with ellipsis to fit."
+            ),
         ),
         OptionRecommendation(
             name="xtc_progress_percentage",

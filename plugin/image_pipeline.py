@@ -13,6 +13,7 @@ from functools import lru_cache
 from PIL import Image, ImageChops, ImageDraw, ImageFont, ImageOps
 
 from .orientation import OrientationConfig
+from .resource_loader import materialize_resource
 
 # Normalized 4x4 Bayer matrix mapped to [0, 255].
 _BAYER_4X4: tuple[tuple[int, ...], ...] = (
@@ -22,6 +23,7 @@ _BAYER_4X4: tuple[tuple[int, ...], ...] = (
     (248, 120, 216, 88),
 )
 
+_BUNDLED_STATUS_FONT = "fonts/IBMPlexSans-Regular.ttf"
 _FONT_CANDIDATES: tuple[str, ...] = (
     "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
     "/usr/share/fonts/TTF/DejaVuSans.ttf",
@@ -71,6 +73,8 @@ class PipelineOptions:
     keep_cover_portrait: bool = True
     show_page_number: bool = True
     show_chapter_progress: bool = False
+    show_chapter_number: bool = False
+    show_chapter_title: bool = False
     progress_percentage: bool = False
     show_progress_bar: bool = True
     progress_bar_ticks: bool = True
@@ -84,6 +88,11 @@ class PipelineOptions:
 @lru_cache(maxsize=16)
 def _load_status_font(size_px: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
     clamped = max(8, int(size_px))
+    try:
+        bundled_path = materialize_resource(_BUNDLED_STATUS_FONT)
+        return ImageFont.truetype(str(bundled_path), clamped)
+    except Exception:
+        pass
     for candidate in _FONT_CANDIDATES:
         try:
             return ImageFont.truetype(candidate, clamped)
@@ -92,11 +101,20 @@ def _load_status_font(size_px: int) -> ImageFont.FreeTypeFont | ImageFont.ImageF
     return ImageFont.load_default()
 
 
-def _find_chapter(chapters: list[ChapterSpan], page_index: int) -> ChapterSpan | None:
-    for ch in chapters:
+def _find_chapter_with_index(
+    chapters: list[ChapterSpan], page_index: int
+) -> tuple[int, ChapterSpan] | None:
+    """Return the last matching ``(index, span)`` so specific chapters beat wrappers."""
+    match: tuple[int, ChapterSpan] | None = None
+    for idx, ch in enumerate(chapters):
         if ch.start_page <= page_index <= ch.end_page:
-            return ch
-    return None
+            match = (idx, ch)
+    return match
+
+
+def _find_chapter(chapters: list[ChapterSpan], page_index: int) -> ChapterSpan | None:
+    found = _find_chapter_with_index(chapters, page_index)
+    return found[1] if found is not None else None
 
 
 def _quantize_val(val: float, bits: int) -> int:
@@ -267,18 +285,24 @@ def apply_dithering(
 def any_status_enabled(opts: PipelineOptions) -> bool:
     """Return True if any status bar / progress indicator element is enabled."""
     return bool(
-        opts.show_page_number or opts.show_chapter_progress or opts.show_progress_bar
+        opts.show_page_number
+        or opts.show_chapter_progress
+        or opts.show_chapter_number
+        or opts.show_chapter_title
+        or opts.show_progress_bar
     )
 
 
-@lru_cache(maxsize=16)
+@lru_cache(maxsize=32)
 def _measure_status_text_ink(
     font: ImageFont.FreeTypeFont | ImageFont.ImageFont,
+    include_descenders: bool = False,
 ) -> tuple[int, int]:
     """Return ``(top_offset, ink_height)`` for representative status text."""
+    sample = "09/%Ch•ЁЙAgjpqyДЩУр" if include_descenders else "09/%Ch•"
     scratch = Image.new("L", (1, 1), 255)
     draw = ImageDraw.Draw(scratch)
-    bbox = draw.textbbox((0, 0), "09/%Ch•", font=font)
+    bbox = draw.textbbox((0, 0), sample, font=font)
     return int(bbox[1]), max(1, int(bbox[3] - bbox[1]))
 
 
@@ -293,11 +317,22 @@ def compute_status_bar_height(
     if manual > 0:
         return max(8, manual)
 
-    has_text = bool(opts.show_page_number or opts.show_chapter_progress)
+    has_text = bool(
+        opts.show_page_number
+        or opts.show_chapter_progress
+        or opts.show_chapter_number
+        or opts.show_chapter_title
+    )
     has_bar = bool(opts.show_progress_bar)
     has_ticks = bool(has_bar and opts.progress_bar_ticks)
     status_font = font if font is not None else _load_status_font(opts.progress_font_size)
-    text_ink_h = _measure_status_text_ink(status_font)[1] if has_text else 0
+    text_ink_h = (
+        _measure_status_text_ink(
+            status_font, include_descenders=bool(opts.show_chapter_title)
+        )[1]
+        if has_text
+        else 0
+    )
     bar_line_h = 3
     tick_over = 2 if has_ticks else 0
     bar_total_h = (bar_line_h + 2 * tick_over) if has_bar else 0
@@ -327,6 +362,82 @@ def effective_page_margins(
     return margin_left, margin_top, margin_right, margin_bottom
 
 
+def _text_width(
+    draw: ImageDraw.ImageDraw,
+    text: str,
+    font: ImageFont.FreeTypeFont | ImageFont.ImageFont,
+) -> int:
+    if not text:
+        return 0
+    bx0, _by0, bx1, _by1 = draw.textbbox((0, 0), text, font=font)
+    return max(0, int(bx1 - bx0))
+
+
+def _truncate_to_width(
+    draw: ImageDraw.ImageDraw,
+    text: str,
+    font: ImageFont.FreeTypeFont | ImageFont.ImageFont,
+    max_w: int,
+) -> str:
+    cleaned = " ".join(text.split())
+    if not cleaned or max_w <= 0:
+        return ""
+    if _text_width(draw, cleaned, font) <= max_w:
+        return cleaned
+    ellipsis = "…"
+    if _text_width(draw, ellipsis, font) > max_w:
+        return ""
+
+    lo, hi = 1, len(cleaned) - 1
+    best = ""
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        prefix = cleaned[:mid].rstrip()
+        if not prefix:
+            lo = mid + 1
+            continue
+        candidate = f"{prefix}{ellipsis}"
+        if _text_width(draw, candidate, font) <= max_w:
+            best = candidate
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    return best
+
+
+def _build_left_chapter_label(
+    draw: ImageDraw.ImageDraw,
+    chapters: list[ChapterSpan],
+    page_index: int,
+    opts: PipelineOptions,
+    font: ImageFont.FreeTypeFont | ImageFont.ImageFont,
+    max_w: int,
+) -> str:
+    if not (opts.show_chapter_number or opts.show_chapter_title) or max_w <= 0:
+        return ""
+    found = _find_chapter_with_index(chapters, page_index)
+    if found is None:
+        return ""
+    ch_idx, ch = found
+    num_part = f"{ch_idx + 1}/{len(chapters)}" if opts.show_chapter_number else ""
+    title_part = " ".join(ch.title.split()) if opts.show_chapter_title else ""
+
+    if num_part and title_part:
+        full = f"{num_part} · {title_part}"
+        if _text_width(draw, full, font) <= max_w:
+            return full
+        prefix = f"{num_part} · "
+        rem_w = max_w - _text_width(draw, prefix, font)
+        if rem_w > 0:
+            trunc_title = _truncate_to_width(draw, title_part, font, rem_w)
+            if trunc_title:
+                return f"{prefix}{trunc_title}"
+        return _truncate_to_width(draw, num_part, font, max_w)
+    if num_part:
+        return _truncate_to_width(draw, num_part, font, max_w)
+    return _truncate_to_width(draw, title_part, font, max_w)
+
+
 def _draw_status_bar_into(
     canvas: Image.Image,
     area_top: int,
@@ -349,13 +460,13 @@ def _draw_status_bar_into(
     right_x = max(left_x + 1, width - max(0, opts.margin_right))
 
     display_page = page_index + 1
-    parts: list[str] = []
+    right_parts: list[str] = []
     if opts.show_page_number:
         if opts.progress_percentage:
             pct = int(round((display_page / total_pages) * 100))
-            parts.append(f"{pct}%")
+            right_parts.append(f"{pct}%")
         else:
-            parts.append(f"{display_page}/{total_pages}")
+            right_parts.append(f"{display_page}/{total_pages}")
 
     if opts.show_chapter_progress:
         ch = _find_chapter(chapters, page_index)
@@ -364,32 +475,59 @@ def _draw_status_bar_into(
             ch_curr = page_index - ch.start_page + 1
             if opts.progress_percentage:
                 pct = int(round((ch_curr / ch_total) * 100))
-                parts.append(f"Ch {pct}%")
+                right_parts.append(f"Ch {pct}%")
             else:
-                parts.append(f"Ch {ch_curr}/{ch_total}")
+                right_parts.append(f"Ch {ch_curr}/{ch_total}")
 
-    label = "  •  ".join(parts) if parts else ""
-    bx0 = by0 = text_w = ink_h = 0
-    if label:
-        bx0, by0, bx1, by1 = draw.textbbox((0, 0), label, font=status_font)
-        text_w = max(1, int(bx1 - bx0))
-        ink_h = max(1, int(by1 - by0))
+    right_label = "  •  ".join(right_parts) if right_parts else ""
+    rbx0 = right_w = 0
+    right_start_x = right_x
+    if right_label:
+        rbx0, _rby0, rbx1, _rby1 = draw.textbbox((0, 0), right_label, font=status_font)
+        right_w = max(1, int(rbx1 - rbx0))
+        if opts.show_chapter_number or opts.show_chapter_title:
+            right_start_x = max(left_x, right_x - right_w)
+        else:
+            right_start_x = (
+                left_x
+                if len(right_parts) == 1 and not opts.show_page_number
+                else max(left_x, right_x - right_w)
+            )
+
+    min_gap = max(12, opts.progress_font_size)
+    max_left_w = (
+        max(0, right_start_x - left_x - min_gap)
+        if right_label
+        else max(0, right_x - left_x)
+    )
+    left_label = _build_left_chapter_label(
+        draw, chapters, page_index, opts, status_font, max_left_w
+    )
+    has_any_label = bool(left_label or right_label)
+
+    ref_by0 = 0
+    ref_ink_h = 0
+    if has_any_label:
+        ref_by0, ref_ink_h = _measure_status_text_ink(
+            status_font,
+            include_descenders=bool(opts.show_chapter_title and left_label),
+        )
 
     bar_y0 = bar_y1 = 0
     text_ink_top = area_top
-    if opts.show_progress_bar and label:
+    if opts.show_progress_bar and has_any_label:
         line_h = 3 if eff_h >= 20 else 2
         tick_over = 2 if opts.progress_bar_ticks else 0
         gap = 1 if tick_over else 2
-        block_h = line_h + 2 * tick_over + gap + ink_h
+        block_h = line_h + 2 * tick_over + gap + ref_ink_h
         edge_pad = min(2, max(0, eff_h - block_h))
         if opts.progress_position == "top":
             text_ink_top = area_top + edge_pad
-            bar_y0 = text_ink_top + ink_h + gap + tick_over
+            bar_y0 = text_ink_top + ref_ink_h + gap + tick_over
             bar_y1 = min(area_bottom - 1 - tick_over, bar_y0 + line_h - 1)
             bar_y1 = max(bar_y0, bar_y1)
         else:
-            text_ink_top = area_bottom - edge_pad - ink_h
+            text_ink_top = area_bottom - edge_pad - ref_ink_h
             bar_y1 = text_ink_top - gap - tick_over - 1
             bar_y0 = max(area_top + tick_over, bar_y1 - line_h + 1)
             bar_y1 = max(bar_y0, bar_y1)
@@ -405,12 +543,12 @@ def _draw_status_bar_into(
             bar_y1 = area_bottom - 1 - edge_pad - tick_over
             bar_y0 = max(area_top + tick_over, bar_y1 - line_h + 1)
             bar_y1 = max(bar_y0, bar_y1)
-    elif label:
-        edge_pad = min(2, max(0, eff_h - ink_h))
+    elif has_any_label:
+        edge_pad = min(2, max(0, eff_h - ref_ink_h))
         if opts.progress_position == "top":
             text_ink_top = area_top + edge_pad
         else:
-            text_ink_top = max(area_top, area_bottom - edge_pad - ink_h)
+            text_ink_top = max(area_top, area_bottom - edge_pad - ref_ink_h)
 
     if opts.show_progress_bar:
         # Bar track (1px black outline) and filled portion.
@@ -430,13 +568,13 @@ def _draw_status_bar_into(
                     tx = max(left_x, min(right_x, tx))
                     draw.line([(tx, tick_top), (tx, tick_bottom)], fill=0, width=1)
 
-    if label:
-        desired_left = (
-            left_x
-            if len(parts) == 1 and not opts.show_page_number
-            else max(left_x, right_x - text_w)
-        )
-        draw.text((desired_left - bx0, text_ink_top - by0), label, fill=0, font=status_font)
+    if has_any_label:
+        y_draw = text_ink_top - ref_by0
+        if left_label:
+            lbx0 = draw.textbbox((0, 0), left_label, font=status_font)[0]
+            draw.text((left_x - lbx0, y_draw), left_label, fill=0, font=status_font)
+        if right_label:
+            draw.text((right_start_x - rbx0, y_draw), right_label, fill=0, font=status_font)
 
 
 def draw_status_bar(

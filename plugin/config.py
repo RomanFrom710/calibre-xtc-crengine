@@ -101,6 +101,8 @@ ALL_XTC_OPTIONS: tuple[str, ...] = (
     "xtc_keep_cover_portrait",
     "xtc_show_page_number",
     "xtc_show_chapter_progress",
+    "xtc_show_chapter_number",
+    "xtc_show_chapter_title",
     "xtc_progress_percentage",
     "xtc_show_progress_bar",
     "xtc_progress_bar_ticks",
@@ -562,6 +564,10 @@ def build_plugin_widget_class() -> type:
             prog_form.addRow(self.opt_xtc_show_page_number)
             self.opt_xtc_show_chapter_progress = QCheckBox("Show chapter progress")
             prog_form.addRow(self.opt_xtc_show_chapter_progress)
+            self.opt_xtc_show_chapter_number = QCheckBox("Show chapter number (left)")
+            prog_form.addRow(self.opt_xtc_show_chapter_number)
+            self.opt_xtc_show_chapter_title = QCheckBox("Show chapter title (left)")
+            prog_form.addRow(self.opt_xtc_show_chapter_title)
             self.opt_xtc_progress_percentage = QCheckBox("Show progress as percentage")
             prog_form.addRow(self.opt_xtc_progress_percentage)
             self.opt_xtc_show_progress_bar = QCheckBox("Show progress bar")
@@ -828,6 +834,8 @@ def build_plugin_widget_class() -> type:
                 status_opts = PipelineOptions(
                     show_page_number=bool(recs["xtc_show_page_number"]),
                     show_chapter_progress=bool(recs["xtc_show_chapter_progress"]),
+                    show_chapter_number=bool(recs["xtc_show_chapter_number"]),
+                    show_chapter_title=bool(recs["xtc_show_chapter_title"]),
                     show_progress_bar=bool(recs["xtc_show_progress_bar"]),
                     progress_bar_ticks=bool(recs["xtc_progress_bar_ticks"]),
                     progress_position=str(recs["xtc_progress_position"]),
@@ -1058,6 +1066,8 @@ def build_plugin_widget_class() -> type:
                     keep_cover_portrait=bool(recs["xtc_keep_cover_portrait"]),
                     show_page_number=bool(recs["xtc_show_page_number"]),
                     show_chapter_progress=bool(recs["xtc_show_chapter_progress"]),
+                    show_chapter_number=bool(recs["xtc_show_chapter_number"]),
+                    show_chapter_title=bool(recs["xtc_show_chapter_title"]),
                     progress_percentage=bool(recs["xtc_progress_percentage"]),
                     show_progress_bar=bool(recs["xtc_show_progress_bar"]),
                     progress_bar_ticks=bool(recs["xtc_progress_bar_ticks"]),

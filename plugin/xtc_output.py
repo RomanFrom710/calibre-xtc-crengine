@@ -35,7 +35,9 @@ from .constants import (
     DEFAULT_PROGRESS_HEIGHT,
     DEFAULT_PROGRESS_PERCENTAGE,
     DEFAULT_PROGRESS_POSITION,
+    DEFAULT_SHOW_CHAPTER_NUMBER,
     DEFAULT_SHOW_CHAPTER_PROGRESS,
+    DEFAULT_SHOW_CHAPTER_TITLE,
     DEFAULT_SHOW_PAGE_NUMBER,
     DEFAULT_SHOW_PROGRESS_BAR,
     DEFAULT_TEXT_ALIGN,
@@ -131,6 +133,12 @@ def build_pipeline_options(opts: Any) -> PipelineOptions:
         show_page_number=bool(_opt(opts, "xtc_show_page_number", DEFAULT_SHOW_PAGE_NUMBER)),
         show_chapter_progress=bool(
             _opt(opts, "xtc_show_chapter_progress", DEFAULT_SHOW_CHAPTER_PROGRESS)
+        ),
+        show_chapter_number=bool(
+            _opt(opts, "xtc_show_chapter_number", DEFAULT_SHOW_CHAPTER_NUMBER)
+        ),
+        show_chapter_title=bool(
+            _opt(opts, "xtc_show_chapter_title", DEFAULT_SHOW_CHAPTER_TITLE)
         ),
         progress_percentage=bool(
             _opt(opts, "xtc_progress_percentage", DEFAULT_PROGRESS_PERCENTAGE)

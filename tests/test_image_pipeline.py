@@ -269,3 +269,122 @@ def test_process_page_image_pre_dithered(
     assert strip.getpixel((0, 0)) == bg
     assert strip.getpixel((orient.render_width - 1, 27)) == bg
     assert ink in strip.tobytes()
+
+
+@pytest.mark.parametrize("show_num,show_title", [(True, False), (False, True), (True, True)])
+@pytest.mark.parametrize("dark_mode", [False, True])
+@pytest.mark.parametrize("pre_dithered", [False, True])
+def test_status_bar_left_chapter_labels_and_dark_mode(
+    show_num: bool,
+    show_title: bool,
+    dark_mode: bool,
+    pre_dithered: bool,
+) -> None:
+    from plugin.image_pipeline import any_status_enabled, compute_status_bar_height
+
+    orient = OrientationConfig.from_dimensions(480, 800, "portrait")
+    bg = 0 if (dark_mode and pre_dithered) else 255
+    canvas = Image.new("L", (480, 800), bg)
+    chapters = [
+        ChapterSpan("Intro", 2, 10),
+        ChapterSpan("Глава 3 Экономика и общество", 11, 40),
+    ]
+    opts = PipelineOptions(
+        mode="xtc",
+        dither_mode="threshold",
+        dark_mode=dark_mode,
+        show_page_number=True,
+        show_chapter_progress=True,
+        show_chapter_number=show_num,
+        show_chapter_title=show_title,
+        show_progress_bar=False,
+        progress_height=0,
+        progress_font_size=14,
+        margin_left=16,
+        margin_right=16,
+    )
+    assert any_status_enabled(opts)
+    bar_h = compute_status_bar_height(opts)
+    assert bar_h > 0
+
+    out = process_page_image(
+        canvas, 15, 100, chapters, orient, opts, pre_dithered=pre_dithered
+    )
+    strip = out.crop((0, 800 - bar_h, 480, 800))
+    ink = 255 if dark_mode else 0
+    expected_bg = 0 if dark_mode else 255
+    assert strip.getpixel((0, 0)) == expected_bg
+    assert strip.getpixel((479, bar_h - 1)) == expected_bg
+    # Left chapter region and right page number region both have ink with clear gap between them.
+    assert ink in strip.crop((16, 0, 240, bar_h)).tobytes()
+    assert ink in strip.crop((320, 0, 464, bar_h)).tobytes()
+    assert all(out.getpixel((x, 799)) == expected_bg for x in range(480))
+
+
+def test_status_bar_left_chapter_only_enables_bar() -> None:
+    from plugin.image_pipeline import any_status_enabled, compute_status_bar_height
+
+    opts = PipelineOptions(
+        show_page_number=False,
+        show_chapter_progress=False,
+        show_progress_bar=False,
+        show_chapter_number=True,
+        show_chapter_title=False,
+    )
+    assert any_status_enabled(opts)
+    bar_h = compute_status_bar_height(opts)
+    assert bar_h > 0
+    base = Image.new("L", (320, 120), 255)
+    drawn = draw_status_bar(base, 0, 20, [ChapterSpan("Ch 1", 0, 9)], opts)
+    strip = drawn.crop((0, 120 - bar_h, 320, 120))
+    assert 0 in strip.crop((16, 0, 80, bar_h)).tobytes()
+
+
+def test_left_chapter_label_truncation_front_matter_and_overlap() -> None:
+    from PIL import ImageDraw
+
+    from plugin.image_pipeline import (
+        _build_left_chapter_label,
+        _find_chapter_with_index,
+        _load_status_font,
+        _text_width,
+        _truncate_to_width,
+    )
+
+    scratch = Image.new("L", (1, 1), 255)
+    draw = ImageDraw.Draw(scratch)
+    font = _load_status_font(14)
+
+    # Overlapping start page picks the specific chapter (last match).
+    chapters = [
+        ChapterSpan("Part I", 5, 5),
+        ChapterSpan("1. Transformed", 5, 20),
+        ChapterSpan(
+            "Приложение А Образование и неграмотность, землепользование, уровень жизни",
+            21,
+            50,
+        ),
+    ]
+    found = _find_chapter_with_index(chapters, 5)
+    assert found is not None
+    assert found[0] == 1
+    assert found[1].title == "1. Transformed"
+
+    # Front matter before chapter 0 returns empty label.
+    opts_both = PipelineOptions(show_chapter_number=True, show_chapter_title=True)
+    assert _build_left_chapter_label(draw, chapters, 0, opts_both, font, 300) == ""
+
+    # Long Cyrillic title fits within max_w with ellipsis.
+    truncated = _build_left_chapter_label(draw, chapters, 25, opts_both, font, 180)
+    assert truncated.startswith("3/3 · ")
+    assert truncated.endswith("…")
+    assert _text_width(draw, truncated, font) <= 180
+
+    # Very narrow space falls back cleanly to chapter number only.
+    num_w = _text_width(draw, "3/3", font)
+    narrow = _build_left_chapter_label(draw, chapters, 25, opts_both, font, num_w + 2)
+    assert narrow == "3/3"
+
+    # Direct truncation returns empty if max_w is smaller than ellipsis.
+    assert _truncate_to_width(draw, "Long title", font, 1) == ""
+    assert _truncate_to_width(draw, "  A\n  B  ", font, 200) == "A B"
