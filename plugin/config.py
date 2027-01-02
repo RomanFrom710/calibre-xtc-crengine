@@ -91,6 +91,7 @@ ALL_XTC_OPTIONS: tuple[str, ...] = (
     "xtc_hyphenation",
     "xtc_footnote_mode",
     "xtc_embedded_styles",
+    "xtc_ignore_publisher_font_size",
     "xtc_embedded_fonts",
     "xtc_dither_mode",
     "xtc_dither_strength",
@@ -362,6 +363,9 @@ def build_plugin_widget_class() -> type:
                     self.apply_recommendations(migrated)
 
             self._sync_custom_dims_enabled()
+            self.opt_xtc_ignore_publisher_font_size.setEnabled(
+                self.opt_xtc_embedded_styles.isChecked()
+            )
             self._init_preview_timer()
             self._update_footnote_warning()
             QTimer.singleShot(150, self._refresh_preview)
@@ -511,6 +515,11 @@ def build_plugin_widget_class() -> type:
 
             self.opt_xtc_embedded_styles = QCheckBox("Use publisher CSS styles")
             layout_form.addRow(self.opt_xtc_embedded_styles)
+            self.opt_xtc_ignore_publisher_font_size = QCheckBox("Ignore publisher font-size")
+            self.opt_xtc_embedded_styles.toggled.connect(
+                self.opt_xtc_ignore_publisher_font_size.setEnabled
+            )
+            layout_form.addRow(self.opt_xtc_ignore_publisher_font_size)
             self.opt_xtc_embedded_fonts = QCheckBox("Use embedded EPUB fonts")
             layout_form.addRow(self.opt_xtc_embedded_fonts)
             margin_vbox.addLayout(layout_form)
@@ -1150,6 +1159,7 @@ def build_plugin_widget_class() -> type:
                     "hyphenation": str(recs["xtc_hyphenation"]),
                     "footnotes": footnote_mode == "bottom",
                     "embeddedStyles": bool(recs["xtc_embedded_styles"]),
+                    "ignorePublisherFontSize": bool(recs["xtc_ignore_publisher_font_size"]),
                     "embeddedFonts": bool(recs["xtc_embedded_fonts"]),
                 }
 
@@ -1170,6 +1180,7 @@ def build_plugin_widget_class() -> type:
                     cre_settings["hyphenation"],
                     cre_settings["footnotes"],
                     cre_settings["embeddedStyles"],
+                    cre_settings["ignorePublisherFontSize"],
                     cre_settings["embeddedFonts"],
                 )
 

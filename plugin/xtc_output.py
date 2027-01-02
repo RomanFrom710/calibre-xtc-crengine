@@ -21,6 +21,7 @@ from .constants import (
     DEFAULT_FOOTNOTE_MODE,
     DEFAULT_HEIGHT,
     DEFAULT_HYPHENATION,
+    DEFAULT_IGNORE_PUBLISHER_FONT_SIZE,
     DEFAULT_INCLUDE_COVER,
     DEFAULT_KEEP_COVER_PORTRAIT,
     DEFAULT_LINE_HEIGHT,
@@ -112,6 +113,9 @@ def build_crengine_settings(
         "hyphenation": str(_opt(opts, "xtc_hyphenation", DEFAULT_HYPHENATION)),
         "footnotes": resolve_footnote_mode(opts) == "bottom",
         "embeddedStyles": bool(_opt(opts, "xtc_embedded_styles", True)),
+        "ignorePublisherFontSize": bool(
+            _opt(opts, "xtc_ignore_publisher_font_size", DEFAULT_IGNORE_PUBLISHER_FONT_SIZE)
+        ),
         "embeddedFonts": bool(_opt(opts, "xtc_embedded_fonts", True)),
     }
 

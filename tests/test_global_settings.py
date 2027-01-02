@@ -96,3 +96,24 @@ def test_clear_book_and_all_books_xtc_overrides() -> None:
     assert removed == 1
     assert 2 not in store
     assert 3 in store
+
+
+def test_ignore_publisher_font_size_default_and_forwarding() -> None:
+    from types import SimpleNamespace
+
+    from plugin.constants import DEFAULT_IGNORE_PUBLISHER_FONT_SIZE
+    from plugin.image_pipeline import PipelineOptions
+    from plugin.orientation import OrientationConfig
+    from plugin.xtc_output import build_crengine_settings
+
+    assert DEFAULT_IGNORE_PUBLISHER_FONT_SIZE is True
+    orient = OrientationConfig.from_dimensions(480, 800, "portrait")
+    pipe_opts = PipelineOptions()
+
+    s_default = build_crengine_settings(SimpleNamespace(), orient, "Literata", pipe_opts)
+    assert s_default["ignorePublisherFontSize"] is True
+
+    s_off = build_crengine_settings(
+        SimpleNamespace(xtc_ignore_publisher_font_size=False), orient, "Literata", pipe_opts
+    )
+    assert s_off["ignorePublisherFontSize"] is False

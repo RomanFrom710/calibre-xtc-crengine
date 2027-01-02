@@ -606,6 +606,62 @@ async function main() {
     fnRenderer.delete();
   }
 
+  // Test overriding publisher body font-size via user stylesheet.
+  function buildSmallBodyEpub() {
+    const para = "Repeated prose sentence for checking publisher font size override in CREngine. ".repeat(18);
+    const ch = `<?xml version="1.0" encoding="utf-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml" xml:lang="en">
+<head><style>p { font-size: 0.7em; } h1 { font-size: 1.6em; }</style></head>
+<body><h1>Chapter Heading</h1><p>${para}</p><p>${para}</p></body></html>`;
+    const opf = `<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="2.0" unique-identifier="uid">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:identifier id="uid">urn:uuid:44444444-5555-6666-7777-888888888888</dc:identifier>
+    <dc:title>Font Size Override Test</dc:title>
+    <dc:language>en</dc:language>
+  </metadata>
+  <manifest><item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/></manifest>
+  <spine><itemref idref="ch1"/></spine>
+</package>`;
+    const container = `<?xml version="1.0" encoding="utf-8"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles>
+</container>`;
+    return buildStoreZip([
+      { name: "mimetype", data: "application/epub+zip" },
+      { name: "META-INF/container.xml", data: container },
+      { name: "OEBPS/content.opf", data: opf },
+      { name: "OEBPS/ch1.xhtml", data: ch },
+    ]);
+  }
+  const fsRenderer = new mod.CrengineRenderer(480, 800);
+  let smallBodyPages = 0;
+  let overrideBodyPages = 0;
+  try {
+    fsRenderer.setBaseStyleSheet(baseCss);
+    fsRenderer.setFontFace("Literata");
+    fsRenderer.setFontSize(32);
+    fsRenderer.setEmbeddedStyles(true);
+    const fsEpub = buildSmallBodyEpub();
+    const fsPtr = copyIntoWasm(mod, fsEpub);
+    try {
+      assert.equal(fsRenderer.loadEpubFromMemory(fsPtr, fsEpub.length), true);
+    } finally {
+      mod._free(fsPtr);
+    }
+    smallBodyPages = fsRenderer.relayout();
+    fsRenderer.setUserStyleSheet(
+      "html, body, section, article, main, p, li, dd, dt, blockquote { font-size: 100% !important; }"
+    );
+    overrideBodyPages = fsRenderer.relayout();
+    assert.ok(
+      overrideBodyPages > smallBodyPages,
+      `Expected user stylesheet to enlarge 0.7em body text (${overrideBodyPages} vs ${smallBodyPages})`
+    );
+  } finally {
+    fsRenderer.delete();
+  }
+
   console.log(
     JSON.stringify({
       status: "ok",
@@ -619,6 +675,8 @@ async function main() {
       stats0,
       hyphenInkDiffs,
       fnPages,
+      smallBodyPages,
+      overrideBodyPages,
       weight400Mean: Number(w400.mean.toFixed(2)),
       weight700Mean: Number(w700.mean.toFixed(2)),
       gamma06Mean: Number(gLow.mean.toFixed(2)),

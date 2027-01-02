@@ -17,6 +17,8 @@
   let currentHeight = 800;
 
   // Reusable typed-array buffers for fast V8 JIT dithering without per-page allocations.
+  const IGNORE_PUBLISHER_FONT_SIZE_CSS =
+    "html, body, section, article, main, p, li, dd, dt, blockquote { font-size: 100% !important; }";
   const BAYER_4X4 = new Uint8Array([
     8, 136, 40, 168,
     200, 72, 232, 104,
@@ -296,6 +298,11 @@
     }
     if (settings.embeddedStyles != null) {
       renderer.setEmbeddedStyles(Boolean(settings.embeddedStyles));
+    }
+    if (settings.ignorePublisherFontSize != null) {
+      renderer.setUserStyleSheet(
+        settings.ignorePublisherFontSize ? IGNORE_PUBLISHER_FONT_SIZE_CSS : ""
+      );
     }
     if (settings.embeddedFonts != null) {
       renderer.setEmbeddedFonts(Boolean(settings.embeddedFonts));

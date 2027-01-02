@@ -27,6 +27,7 @@ from .constants import (
     DEFAULT_FOOTNOTE_MODE,
     DEFAULT_HEIGHT,
     DEFAULT_HYPHENATION,
+    DEFAULT_IGNORE_PUBLISHER_FONT_SIZE,
     DEFAULT_INCLUDE_COVER,
     DEFAULT_KEEP_COVER_PORTRAIT,
     DEFAULT_LINE_HEIGHT,
@@ -173,6 +174,15 @@ class XTCOutputPlugin(OutputFormatPlugin):
             name="xtc_embedded_styles",
             recommended_value=True,
             help="Apply embedded EPUB CSS stylesheets.",
+        ),
+        OptionRecommendation(
+            name="xtc_ignore_publisher_font_size",
+            recommended_value=DEFAULT_IGNORE_PUBLISHER_FONT_SIZE,
+            help=(
+                "Ignore publisher body font-size rules (such as 0.9em on paragraphs) "
+                "so your chosen font size stays consistent across books while keeping "
+                "headings and footnotes scaled."
+            ),
         ),
         OptionRecommendation(
             name="xtc_embedded_fonts",
