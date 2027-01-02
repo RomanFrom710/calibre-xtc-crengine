@@ -196,6 +196,23 @@ def _prune_ncx_navpoints(ncx_path: str, ncx_bytes: bytes, drop_files: set[str]) 
     return f'<?xml version="1.0" encoding="utf-8"?>\n{xml_str}'.encode()
 
 
+def apply_plumber_overrides(opts: Any, input_fmt: str) -> None:
+    """Disable Calibre Plumber transforms that distort XTC layout vs Live Preview."""
+    # Prevent Calibre's Plumber from stacking default 5pt margins, font-size
+    # rescaling, and 120% minimum line-height on top of XTC's own CREngine
+    # layout settings so converted output matches Live Preview 1:1.
+    opts.margin_left = -1
+    opts.margin_right = -1
+    opts.margin_top = -1
+    opts.margin_bottom = -1
+    opts.disable_font_rescaling = True
+    opts.minimum_line_height = 0.0
+    opts.remove_fake_margins = False
+    if (input_fmt or "").lower() == "epub":
+        opts.page_breaks_before = None
+        opts.chapter_mark = "none"
+
+
 def postprocess_epub_zip_with_stats(
     src_epub: Path,
     dst_epub: Path,
@@ -223,24 +240,70 @@ def postprocess_epub_zip_with_stats(
     fn_stats = fn_res.stats
     empty_note_files = fn_res.empty_note_files
     norm_fn_mode = normalize_footnote_mode(footnote_mode)
-    toc_drop_files = (
-        empty_note_files | fn_res.note_only_files if norm_fn_mode != "off" else set()
-    )
 
-    opf_cover_ids: set[str] = set()
+    # Detect leading HTML cover spine items upfront so NCX pruning works even when
+    # toc.ncx precedes the OPF file in ZIP order.
+    opf_cover_ids_by_file: dict[str, set[str]] = {}
+    stripped_cover_files: set[str] = set()
     if strip_cover_spine:
         for name, raw in raw_map.items():
-            if name.lower().endswith(".opf"):
-                opf_text = raw.decode("utf-8", errors="replace")
-                for m in re.finditer(
-                    r"""<item\b[^>]*id\s*=\s*["']([^"']+)["'][^>]*href\s*=\s*["']([^"']+)["'][^>]*>""",
-                    opf_text,
+            if not name.lower().endswith(".opf"):
+                continue
+            opf_text = raw.decode("utf-8", errors="replace")
+            id_to_href: dict[str, str] = {}
+            cover_ids: set[str] = set()
+            for m in re.finditer(r"""<item\b[^>]*>""", opf_text, re.IGNORECASE):
+                tag = m.group(0)
+                id_m = re.search(r"""\bid\s*=\s*["']([^"']+)["']""", tag, re.IGNORECASE)
+                href_m = re.search(r"""\bhref\s*=\s*["']([^"']+)["']""", tag, re.IGNORECASE)
+                if not id_m or not href_m:
+                    continue
+                item_id, href = id_m.group(1), href_m.group(1)
+                clean_href = urllib.parse.unquote(href.strip()).split("#", 1)[0]
+                id_to_href[item_id] = clean_href
+                if (
+                    _COVER_HINT_RE.search(item_id) or _COVER_HINT_RE.search(clean_href)
+                ) and clean_href.lower().endswith(_HTML_EXTS):
+                    cover_ids.add(item_id)
+            if not cover_ids:
+                continue
+            spine_block = re.search(
+                r"""<spine\b[^>]*>.*?</spine>""", opf_text, re.IGNORECASE | re.DOTALL
+            )
+            spine_src = spine_block.group(0) if spine_block else opf_text
+            all_itemrefs = list(
+                re.finditer(
+                    r"""<itemref\b[^>]*\bidref\s*=\s*["']([^"']+)["'][^>]*/?>""",
+                    spine_src,
                     re.IGNORECASE,
-                ):
-                    item_id, href = m.group(1), m.group(2)
-                    if _COVER_HINT_RE.search(item_id) or _COVER_HINT_RE.search(href):
-                        if href.lower().endswith(_HTML_EXTS):
-                            opf_cover_ids.add(item_id)
+                )
+            )
+            if len(all_itemrefs) <= 1:
+                continue
+            leading_strip_ids: list[str] = []
+            for ref_m in all_itemrefs:
+                if len(leading_strip_ids) >= len(all_itemrefs) - 1:
+                    break
+                ref_id = ref_m.group(1)
+                if ref_id not in cover_ids:
+                    break
+                leading_strip_ids.append(ref_id)
+            if leading_strip_ids:
+                opf_cover_ids_by_file[name] = set(leading_strip_ids)
+                base_dir = posixpath.dirname(name)
+                for ref_id in leading_strip_ids:
+                    href = id_to_href.get(ref_id, "")
+                    if href:
+                        resolved = posixpath.normpath(
+                            posixpath.join(base_dir, href) if base_dir else href
+                        )
+                        if resolved.startswith("./"):
+                            resolved = resolved[2:]
+                        stripped_cover_files.add(resolved)
+
+    toc_drop_files = (
+        (empty_note_files | fn_res.note_only_files) if norm_fn_mode != "off" else set()
+    ) | stripped_cover_files
 
     with zipfile.ZipFile(dst_epub, "w", compression=zipfile.ZIP_DEFLATED) as zout:
         # Write mimetype first and uncompressed per EPUB spec.
@@ -262,17 +325,21 @@ def postprocess_epub_zip_with_stats(
                 text = raw.decode("utf-8", errors="replace")
                 raw = clean_xhtml(text).encode("utf-8")
             elif lower.endswith(".opf") and (
-                (strip_cover_spine and opf_cover_ids) or empty_note_files
+                item.filename in opf_cover_ids_by_file or empty_note_files
             ):
                 text = raw.decode("utf-8", errors="replace")
-                if strip_cover_spine and opf_cover_ids:
-                    # Only drop the very first spine itemref when it points to a titlepage/cover.
-                    spine_match = re.search(
-                        r"""(<spine\b[^>]*>\s*)(<itemref\b[^>]*idref\s*=\s*["']([^"']+)["'][^>]*/?>)""",
-                        text,
-                        re.IGNORECASE,
-                    )
-                    if spine_match and spine_match.group(3) in opf_cover_ids:
+                strip_ids = opf_cover_ids_by_file.get(item.filename)
+                if strip_ids:
+                    # Remove consecutive leading cover/titlepage itemrefs (e.g. when
+                    # Calibre's CoverManager prepends titlepage ahead of cover.xhtml).
+                    while True:
+                        spine_match = re.search(
+                            r"""(<spine\b[^>]*>\s*)(<itemref\b[^>]*\bidref\s*=\s*["']([^"']+)["'][^>]*/?>)""",
+                            text,
+                            re.IGNORECASE,
+                        )
+                        if not spine_match or spine_match.group(3) not in strip_ids:
+                            break
                         start, end = spine_match.span(2)
                         text = text[:start] + text[end:]
                 if empty_note_files:
@@ -426,20 +493,23 @@ def package_oeb_to_epub(
         "epub_toc_at_end": False,
         "epub_flatten": False,
         "epub_version": "2",
-        "dont_split_on_page_breaks": False,
-        "flow_size": 260,
+        "dont_split_on_page_breaks": True,
+        "flow_size": 0,
         "no_default_epub_cover": True,
         "no_svg_cover": True,
         "preserve_cover_aspect_ratio": True,
-        "epub_max_image_size": "profile",
+        "epub_max_image_size": "none",
         "toc_title": None,
     }
     for key, value in defaults.items():
         if not hasattr(epub_opts, key):
             setattr(epub_opts, key, value)
-    # Force EPUB 2 for the internal CREngine handoff (avoids EPUB 3 upgrade bugs
-    # on Calibre 7.6 + Python 3.12 and ensures clean NCX TOC handling).
+    # Force EPUB 2 and disable splitting/rescaling for the internal CREngine
+    # handoff so page breaks and images match Live Preview 1:1.
     epub_opts.epub_version = "2"
+    epub_opts.flow_size = 0
+    epub_opts.dont_split_on_page_breaks = True
+    epub_opts.epub_max_image_size = "none"
 
     epub_plugin.convert(oeb_book, str(raw_epub), input_plugin, epub_opts, log)
 

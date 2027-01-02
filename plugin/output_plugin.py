@@ -318,6 +318,10 @@ class XTCOutputPlugin(OutputFormatPlugin):
     }
 
     def specialize_options(self, log: Any, opts: Any, input_fmt: str) -> None:
+        from .epub_packager import apply_plumber_overrides
+
+        apply_plumber_overrides(opts, input_fmt)
+
         # Must import QtWebEngine and configure headless QPA before QApplication is created.
         try:
             from calibre.gui2 import must_use_qt

@@ -338,10 +338,11 @@ def build_plugin_widget_class() -> type:
             self._chapters: list[ChapterSpan] = []
             self._doc_pages = 0
             self._current_page = 0
+            self._cover_offset = 0
             self._cover_image: Image.Image | None = None
             self._preview_closed = False
             self._footnote_stats_cache: dict[str, FootnoteStats] = {}
-            self._processed_preview_cache: dict[tuple[str, str, bool], Path] = {}
+            self._processed_preview_cache: dict[tuple[str, str, bool, bool], Path] = {}
             self._book_footnote_stats_loaded = False
             self._book_footnote_stats: FootnoteStats | None = None
             self._active_preview_stats: FootnoteStats | None = None
@@ -787,8 +788,9 @@ def build_plugin_widget_class() -> type:
             raw_epub: Path,
             footnote_mode: str,
             clean_css: bool,
+            strip_cover_spine: bool = False,
         ) -> tuple[Path, FootnoteStats]:
-            cache_key = (source_key, footnote_mode, clean_css)
+            cache_key = (source_key, footnote_mode, clean_css, strip_cover_spine)
             cached_path = self._processed_preview_cache.get(cache_key)
             if cached_path is not None and cached_path.is_file():
                 return cached_path, self._footnote_stats_cache.get(source_key, FootnoteStats())
@@ -796,13 +798,13 @@ def build_plugin_widget_class() -> type:
             if self._preview_work_dir is None:
                 self._preview_work_dir = Path(tempfile.mkdtemp(prefix="xtc_preview_"))
             safe_tag = source_key.replace(":", "_").replace("|", "_")
-            out_name = f"{safe_tag}_{footnote_mode}_{int(clean_css)}.epub"
+            out_name = f"{safe_tag}_{footnote_mode}_{int(clean_css)}_{int(strip_cover_spine)}.epub"
             out_path = self._preview_work_dir / out_name
             _, stats = postprocess_epub_zip_with_stats(
                 raw_epub,
                 out_path,
                 clean_css_enabled=clean_css,
-                strip_cover_spine=False,
+                strip_cover_spine=strip_cover_spine,
                 footnote_mode=footnote_mode,
                 mark_footnote_refs=True,
             )
@@ -1132,12 +1134,22 @@ def build_plugin_widget_class() -> type:
 
                 footnote_mode = normalize_footnote_mode(recs.get("xtc_footnote_mode"))
                 clean_css = bool(recs["xtc_clean_epub_css"])
+                include_cover = bool(recs["xtc_include_cover"])
+                has_cover_page = include_cover and (cover_img is not None)
+                cover_offset = 1 if has_cover_page else 0
+                self._cover_offset = cover_offset
                 effective_epub, fn_stats = self._prepare_preview_epub(
-                    source_key, epub_path, footnote_mode, clean_css
+                    source_key,
+                    epub_path,
+                    footnote_mode,
+                    clean_css,
+                    strip_cover_spine=has_cover_page,
                 )
                 self._active_preview_stats = fn_stats
                 self._update_footnote_warning(recs=recs, active_stats=fn_stats)
-                effective_source_key = f"{source_key}|fn={footnote_mode}|css={int(clean_css)}"
+                effective_source_key = (
+                    f"{source_key}|fn={footnote_mode}|css={int(clean_css)}|cov={int(has_cover_page)}"
+                )
 
                 cre_settings = {
                     "width": orient.render_width,
@@ -1212,7 +1224,10 @@ def build_plugin_widget_class() -> type:
                     return
 
                 self._current_page = max(0, min(self._doc_pages - 1, self._current_page))
-                self._chapters = build_chapter_spans(self._toc_entries, self._doc_pages)
+                total_output_pages = self._doc_pages + cover_offset
+                self._chapters = build_chapter_spans(
+                    self._toc_entries, total_output_pages, page_offset=cover_offset
+                )
 
                 bits = 2 if pipe_opts.mode == "xtch" else 1
                 gray_key = (
@@ -1235,15 +1250,17 @@ def build_plugin_widget_class() -> type:
 
                 final_img = process_page_image(
                     self._cached_gray_img,
-                    page_index=self._current_page,
-                    total_pages=self._doc_pages,
+                    page_index=self._current_page + cover_offset,
+                    total_pages=total_output_pages,
                     chapters=self._chapters,
                     orient=orient,
                     opts=pipe_opts,
                     pre_dithered=True,
                 )
                 self.preview_canvas.set_pixmap(_pil_to_qpixmap(final_img, QImage, QPixmap))
-                self.lbl_page.setText(f"Page {self._current_page + 1} / {self._doc_pages}")
+                self.lbl_page.setText(
+                    f"Page {self._current_page + cover_offset + 1} / {total_output_pages}"
+                )
                 self.btn_prev.setEnabled(self._current_page > 0)
                 self.btn_next.setEnabled(self._current_page < self._doc_pages - 1)
                 self._sync_chapter_combo_to_page()
@@ -1270,7 +1287,7 @@ def build_plugin_widget_class() -> type:
             self.chapter_combo.clear()
             for ch in self._toc_entries:
                 title = str(ch.get("title") or "").strip()
-                page = int(ch.get("page", 0)) + 1
+                page = int(ch.get("page", 0)) + self._cover_offset + 1
                 self.chapter_combo.addItem(f"{title} (p.{page})")
             self.chapter_combo.blockSignals(False)
             self._sync_chapter_combo_to_page()
